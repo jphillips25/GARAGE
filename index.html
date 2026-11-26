@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Garage</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#1b3347">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap">
+<style>
+:root{
+  --bg:#eef1f4; --card:#ffffff; --ink:#17222d; --muted:#586674; --line:#c9d1d8; --field:#f7f9fa;
+  --band:#1b3347; --band-ink:#f3f6f9; --red:#a30000; --red-ink:#ffffff;
+  --good:#17703a; --bad:#a30000;
+  --display:"Barlow Condensed","Arial Narrow",Arial,sans-serif;
+  --body:"Barlow",system-ui,-apple-system,"Segoe UI",sans-serif;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0e151c; --card:#17212b; --ink:#e7ecf0; --muted:#97a5b1; --line:#34424f; --field:#101922;
+  --band:#0a1117; --red:#ef4444; --red-ink:#1a0505; --good:#4ade80; --bad:#f87171; color-scheme:dark}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 var(--body);
+  padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+.band{background:var(--band);padding:12px 16px}
+.band-in{max-width:480px;margin:0 auto;display:flex;align-items:center;gap:14px}
+.logo{width:96px;height:auto;background:#fff;border-radius:8px;padding:4px;flex:none}
+.band h1{font:700 26px/1 var(--display);letter-spacing:.04em;text-transform:uppercase;color:var(--band-ink);margin:0}
+main{max-width:480px;margin:0 auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 16px}
+h2{font:700 28px/1.1 var(--display);letter-spacing:.02em;text-transform:uppercase;margin:0 0 12px}
+p{margin:0 0 12px}
+label{display:block;font-size:13px;font-weight:600;color:var(--muted);margin:0 0 4px}
+input{display:block;width:100%;min-height:48px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);font:16px var(--body);margin:0 0 14px}
+input:focus-visible,.btn:focus-visible,.link:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.pwrow{display:flex;gap:8px;align-items:flex-start}
+.pwrow input{flex:1;min-width:0}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:0 18px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:600 16px var(--body);cursor:pointer}
+.btn.primary{width:100%;background:var(--red);border-color:var(--red);color:var(--red-ink)}
+.btn.plain{width:100%}
+.btn[disabled]{opacity:.55;cursor:default}
+.pwrow .btn{min-height:48px;padding:0 12px;font-weight:500}
+.msg{min-height:22px;margin:0 0 10px;font-size:15px}
+.msg.err{color:var(--bad)} .msg.ok{color:var(--good)}
+.links{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:16px;font-size:15px}
+.link{background:none;border:0;padding:6px 0;color:var(--ink);font:500 15px var(--body);text-decoration:underline;cursor:pointer}
+.note{color:var(--muted);font-size:14px}
+.who{font:600 18px var(--body);overflow-wrap:anywhere}
+ol{margin:0 0 12px;padding-left:20px} li{margin-bottom:6px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header class="band"><div class="band-in">
+  <img class="logo" src="logo.png" alt="Garage">
+  <h1>Garage</h1>
+</div></header>
+<main id="app" aria-live="polite"></main>
+
+<script src="supabase.js"></script>
+<script src="config.js"></script>
+<script>
+(function(){
+'use strict';
+const app = document.getElementById('app');
+const cfg = window.GARAGE_CONFIG || {};
+const configured = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)\/?$/i.test(cfg.SUPABASE_URL || '') && String(cfg.SUPABASE_ANON_KEY || '').length > 20 && !/PASTE_/.test(cfg.SUPABASE_ANON_KEY) && !/service_role|sb_secret_/.test(cfg.SUPABASE_ANON_KEY);
+const SITE = location.origin + location.pathname.replace(/index\.html$/, '');   // where email links come back to
+const MIN_PW = 8;
+
+let sb = null, current = null, recovering = /(^|[#&])type=recovery(&|$)/.test(location.hash), user = null;
+
+/* ---------- helpers ---------- */
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const validEmail = e => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
+function say(text, kind){ const m = $('msg'); if(!m) return; m.textContent = text || ''; m.className = 'msg' + (kind ? ' ' + kind : ''); }
+function busy(btn, on, label){ if(!btn) return; btn.disabled = on; if(label) btn.textContent = label; }
+function wireShow(btnId, ids){
+  const b = $(btnId); if(!b) return;
+  b.onclick = () => {
+    const show = b.textContent === 'Show';
+    ids.forEach(i => { $(i).type = show ? 'text' : 'password'; });
+    b.textContent = show ? 'Hide' : 'Show';
+  };
+}
+function errText(e){
+  const c = (e && (e.code || '')) + ' ' + (e && e.message || '');
+  if(/over_email_send_rate_limit|rate limit|too many/i.test(c) || (e && e.status === 429)) return 'Too many emails sent. Wait a few minutes and try again.';
+  if(/weak_password|at least|should contain/i.test(c)) return 'That password is too weak. Use at least ' + MIN_PW + ' characters with letters and numbers.';
+  if(/same_password|different from the old/i.test(c)) return 'The new password must be different from the old one.';
+  if(/failed to fetch|network|load failed/i.test(c)) return 'Could not reach the server. Check your internet connection.';
+  return 'Something went wrong. Please try again.';
+}
+
+/* ---------- views ---------- */
+const views = {};
+function show(name, arg){ current = name; views[name](arg); const f = app.querySelector('input'); if(f && name !== 'home') f.focus({preventScroll:true}); }
+
+views.setup = () => {
+  app.innerHTML = `<div class="card"><h2>Setup needed</h2>
+    <p>This app isn't connected to Supabase yet.</p>
+    <ol><li>Open <b>config.js</b> in your GitHub repo.</li>
+    <li>Paste your Supabase <b>Project URL</b> and <b>anon public</b> key between the quotes.</li>
+    <li>Commit the change and reload this page in a minute.</li></ol>
+    <p class="note">Never paste the service_role key.</p></div>`;
+};
+
+views.login = (notice) => {
+  app.innerHTML = `<div class="card"><h2>Log in</h2>
+    <form id="f" novalidate>
+      <label for="em">Email</label>
+      <input id="em" type="email" autocomplete="email username" inputmode="email" autocapitalize="none" spellcheck="false">
+      <label for="pw">Password</label>
+      <div class="pwrow"><input id="pw" type="password" autocomplete="current-password"><button class="btn" id="sh" type="button">Show</button></div>
+      <p class="msg" id="msg" role="status"></p>
+      <button class="btn primary" id="go" type="submit">Log in</button>
+    </form>
+    <div class="links">
+      <button class="link" id="l-forgot" type="button">Forgot password?</button>
+      <button class="link" id="l-email" type="button">Forgot email?</button>
+      <button class="link" id="l-signup" type="button">Create account</button>
+    </div></div>`;
+  if(notice) say(notice.text, notice.kind);
+  wireShow('sh', ['pw']);
+  $('l-forgot').onclick = () => show('forgot', $('em').value.trim());
+  $('l-email').onclick = () => show('forgotEmail');
+  $('l-signup').onclick = () => show('signup', $('em').value.trim());
+  $('f').onsubmit = async ev => {
+    ev.preventDefault();
+    const email = $('em').value.trim().toLowerCase(), password = $('pw').value, go = $('go');
+    if(!validEmail(email)) return say('Enter a valid email address.', 'err');
+    if(!password) return say('Enter your password.', 'err');
+    busy(go, true, 'Logging in...'); say('');
+    try{
+      const { error } = await sb.auth.signInWithPassword({ email, password });
+      if(error){
+        if(error.code === 'email_not_confirmed' || /not confirmed/i.test(error.message)){
+          say('Confirm your email first. Open the email we sent when you signed up.', 'err');
+          addResend(email);
+        } else if(error.code === 'invalid_credentials' || /invalid login/i.test(error.message)){
+          say('Wrong email or password.', 'err');
+        } else say(errText(error), 'err');
+      }
+      // success: onAuthStateChange moves to home
+    }catch(e){ say(errText(e), 'err'); }
+    busy(go, false, 'Log in');
+  };
+};
+function addResend(email){
+  if($('resend')) return;
+  const b = document.createElement('button');
+  b.className = 'btn plain'; b.id = 'resend'; b.type = 'button'; b.textContent = 'Send the confirmation email again'; b.style.marginTop = '10px';
+  b.onclick = async () => {
+    busy(b, true);
+    try{
+      const { error } = await sb.auth.resend({ type:'signup', email, options:{ emailRedirectTo: SITE } });
+      say(error ? errText(error) : 'Sent. Check your inbox and spam folder.', error ? 'err' : 'ok');
+    }catch(e){ say(errText(e), 'err'); }
+    setTimeout(() => busy(b, false), 30000);
+  };
+  $('go').after(b);
+}
+
+views.signup = (prefill) => {
+  app.innerHTML = `<div class="card"><h2>Create account</h2>
+    <form id="f" novalidate>
+      <label for="em">Email</label>
+      <input id="em" type="email" autocomplete="email username" inputmode="email" autocapitalize="none" spellcheck="false">
+      <label for="pw">Password (at least ${MIN_PW} characters)</label>
+      <div class="pwrow"><input id="pw" type="password" autocomplete="new-password"><button class="btn" id="sh" type="button">Show</button></div>
+      <label for="pw2">Type the password again</label>
+      <input id="pw2" type="password" autocomplete="new-password">
+      <p class="msg" id="msg" role="status"></p>
+      <button class="btn primary" id="go" type="submit">Create account</button>
+    </form>
+    <div class="links"><button class="link" id="l-login" type="button">I already have an account</button></div></div>`;
+  if(prefill) $('em').value = prefill;
+  wireShow('sh', ['pw', 'pw2']);
+  $('l-login').onclick = () => show('login');
+  $('f').onsubmit = async ev => {
+    ev.preventDefault();
+    const email = $('em').value.trim().toLowerCase(), pw = $('pw').value, pw2 = $('pw2').value, go = $('go');
+    if(!validEmail(email)) return say('Enter a valid email address.', 'err');
+    if(pw.length < MIN_PW) return say('Password must be at least ' + MIN_PW + ' characters.', 'err');
+    if(pw !== pw2) return say('The two passwords do not match.', 'err');
+    busy(go, true, 'Creating...'); say('');
+    try{
+      const { data, error } = await sb.auth.signUp({ email, password: pw, options:{ emailRedirectTo: SITE } });
+      if(error) say(errText(error), 'err');
+      else if(data.session) { /* email confirmation is off: onAuthStateChange moves to home */ }
+      else show('checkEmail', { email, kind: 'signup' });
+    }catch(e){ say(errText(e), 'err'); }
+    busy(go, false, 'Create account');
+  };
+};
+
+views.checkEmail = ({ email, kind }) => {
+  const signup = kind === 'signup';
+  app.innerHTML = `<div class="card"><h2>Check your email</h2>
+    <p>${signup ? 'We sent a message to' : 'If an account exists for'} <b id="who"></b>${signup ? '. Open it and tap the link to confirm your account, then log in.' : ', a link to reset your password is on its way.'}</p>
+    <p class="note">${signup ? 'If this email already has an account, no new account is made. Log in, or use Forgot password.' : 'The link works once and expires after a while.'} Check your spam folder if you do not see it.</p>
+    <p class="msg" id="msg" role="status"></p>
+    <button class="btn plain" id="back" type="button">Back to log in</button></div>`;
+  $('who').textContent = email;
+  $('back').onclick = () => show('login');
+};
+
+views.forgot = (prefill) => {
+  app.innerHTML = `<div class="card"><h2>Reset password</h2>
+    <p>Enter your account email. We will email you a link to choose a new password. Passwords can't be read back to you, only replaced.</p>
+    <form id="f" novalidate>
+      <label for="em">Email</label>
+      <input id="em" type="email" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false">
+      <p class="msg" id="msg" role="status"></p>
+      <button class="btn primary" id="go" type="submit">Email me a reset link</button>
+    </form>
+    <div class="links"><button class="link" id="l-login" type="button">Back to log in</button></div></div>`;
+  if(prefill) $('em').value = prefill;
+  $('l-login').onclick = () => show('login');
+  $('f').onsubmit = async ev => {
+    ev.preventDefault();
+    const email = $('em').value.trim().toLowerCase(), go = $('go');
+    if(!validEmail(email)) return say('Enter a valid email address.', 'err');
+    busy(go, true, 'Sending...'); say('');
+    try{
+      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: SITE });
+      if(error) say(errText(error), 'err'); else show('checkEmail', { email, kind: 'reset' });
+    }catch(e){ say(errText(e), 'err'); }
+    busy(go, false, 'Email me a reset link');
+  };
+};
+
+views.forgotEmail = () => {
+  app.innerHTML = `<div class="card"><h2>Forgot your email?</h2>
+    <p>Your login is the email address you signed up with. For privacy, the app can't tell you which email is registered.</p>
+    <p>To find it:</p>
+    <ol><li>Think of each email address you might have used.</li>
+    <li>Enter one on the reset screen.</li>
+    <li>The address that receives a reset link is your login. Check the spam folder too.</li></ol>
+    <p class="note">You can also search your inboxes for the confirmation email you got when you signed up.</p>
+    <button class="btn primary" id="go" type="button">Try the reset screen</button>
+    <div class="links"><button class="link" id="l-login" type="button">Back to log in</button></div></div>`;
+  $('go').onclick = () => show('forgot');
+  $('l-login').onclick = () => show('login');
+};
+
+views.recovery = () => {
+  app.innerHTML = `<div class="card"><h2>Choose a new password</h2>
+    <form id="f" novalidate>
+      <label for="pw">New password (at least ${MIN_PW} characters)</label>
+      <div class="pwrow"><input id="pw" type="password" autocomplete="new-password"><button class="btn" id="sh" type="button">Show</button></div>
+      <label for="pw2">Type it again</label>
+      <input id="pw2" type="password" autocomplete="new-password">
+      <p class="msg" id="msg" role="status"></p>
+      <button class="btn primary" id="go" type="submit">Save new password</button>
+    </form></div>`;
+  wireShow('sh', ['pw', 'pw2']);
+  $('f').onsubmit = async ev => {
+    ev.preventDefault();
+    const pw = $('pw').value, pw2 = $('pw2').value, go = $('go');
+    if(pw.length < MIN_PW) return say('Password must be at least ' + MIN_PW + ' characters.', 'err');
+    if(pw !== pw2) return say('The two passwords do not match.', 'err');
+    busy(go, true, 'Saving...'); say('');
+    try{
+      const { error } = await sb.auth.updateUser({ password: pw });
+      if(error){ say(errText(error), 'err'); busy(go, false, 'Save new password'); return; }
+      recovering = false;
+      history.replaceState(null, '', location.pathname + location.search);
+      show('home', { notice: 'Password updated. You are logged in.' });
+    }catch(e){ say(errText(e), 'err'); busy(go, false, 'Save new password'); }
+  };
+};
+
+views.home = (opts) => {
+  app.innerHTML = `<div class="card"><h2>You're logged in</h2>
+    <p class="msg ok" id="msg" role="status"></p>
+    <label>Signed in as</label><p class="who" id="who"></p>
+    <p class="note">Vehicles and receipt scanning come next.</p>
+    <button class="btn plain" id="out" type="button">Log out</button></div>`;
+  $('who').textContent = user && user.email || '';
+  if(opts && opts.notice) say(opts.notice, 'ok');
+  $('out').onclick = async () => {
+    busy($('out'), true, 'Logging out...');
+    try{ await sb.auth.signOut(); }catch(e){}
+    user = null; show('login');
+  };
+};
+
+/* ---------- boot ---------- */
+function urlProblem(){
+  const p = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const code = p.get('error_code'), err = p.get('error');
+  if(!err && !code) return null;
+  history.replaceState(null, '', location.pathname + location.search);
+  if(code === 'otp_expired' || /expired|invalid/i.test(p.get('error_description') || ''))
+    return { text: 'That link has expired or was already used. Request a new one with Forgot password.', kind: 'err' };
+  return { text: 'That link did not work. Request a new one with Forgot password.', kind: 'err' };
+}
+
+if(!configured){ show('setup'); return; }
+
+try{
+  sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+  });
+}catch(e){
+  app.innerHTML = '<div class="card"><h2>Cannot start</h2><p>This browser is blocking storage. Open the app in a normal Chrome tab, not a private window.</p></div>';
+  return;
+}
+
+const bootNotice = urlProblem();
+
+sb.auth.onAuthStateChange((event, session) => {
+  // Keep this callback light: never await Supabase calls inside it.
+  if(event === 'PASSWORD_RECOVERY'){ recovering = true; user = session && session.user; setTimeout(() => show('recovery'), 0); return; }
+  if(recovering){ if(current !== 'recovery' && current !== 'home') setTimeout(() => show('recovery'), 0); return; }
+  if(session && session.user){
+    user = session.user;
+    if(current !== 'home') setTimeout(() => show('home'), 0);
+  } else if(event === 'SIGNED_OUT' || event === 'INITIAL_SESSION'){
+    user = null;
+    if(current !== 'login' && current !== 'signup' && current !== 'forgot' && current !== 'forgotEmail' && current !== 'checkEmail')
+      setTimeout(() => show('login', bootNotice), 0);
+  }
+});
+setTimeout(() => { if(!current) show('login', bootNotice); }, 4000);
+})();
+</script>
+</body></html>
