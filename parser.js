@@ -187,7 +187,14 @@
       var li = lines[i];
       if (!li || SKIP_ITEM.test(li) || findDates(li).length) continue;
       var money = findMoney(li);
-      if (!money.length) continue;
+      if (!money.length) {
+        var nxt = lines[i + 1];
+        if (nxt && /^\$?\s*(\d{1,3}(,\d{3})+|\d+)\.\d{2}\s*[A-Za-z*]?$/.test(nxt) && letters(li) >= 3 && !SKIP_ITEM.test(nxt) && !findDates(nxt).length) {
+          var d0 = clean(li).replace(/[\s.:\-]+$/, '');
+          if (letters(d0) >= 3) { res.items.push({ description: d0, cost: findMoney(nxt)[0].value }); i++; }
+        }
+        continue;
+      }
       var lastM = money[money.length - 1];
       if (li.slice(lastM.end).replace(/[\sTtXxNnFf*]/g, '') !== '') continue;           // amount must end the line
       var desc = clean(li.slice(0, money[0].index)).replace(/^[\d\s.x@]{1,6}(?=[A-Za-z])/, '').replace(/[\s.:\-]+$/, '');

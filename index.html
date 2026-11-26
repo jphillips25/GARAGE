@@ -97,7 +97,7 @@ const SITE = location.origin + location.pathname.replace(/index\.html$/, '');   
 const MIN_PW = 8;
 const inApp = n => n === 'home' || n === 'vehicle' || n === 'vehicleForm' || n === 'recordForm';
 
-let vehicles = [], recordsByVehicle = {}, loaded = false, pendingNotice = null, pendingScan = null, scanToken = 0;
+let vehicles = [], recordsByVehicle = {}, loaded = false, pendingNotice = null, pendingScan = null, pendingPaste = false, scanToken = 0;
 let sb = null, current = null, recovering = /(^|[#&])type=recovery(&|$)/.test(location.hash), user = null;
 
 /* ---------- helpers ---------- */
@@ -457,6 +457,7 @@ views.vehicle = (id) => {
     <div class="card"><h2>Service history</h2>
       <button class="btn primary" id="scan" type="button">Scan a receipt</button>
       <div class="row2" style="margin-top:10px"><button class="btn" id="pick" type="button">Choose a photo</button><button class="btn" id="manual" type="button">Enter by hand</button></div>
+      <button class="btn plain" id="paste" type="button" style="margin-top:10px">Paste copied text</button>
       <input id="f1" class="offscreen" type="file" accept="image/*" capture="environment" tabindex="-1" aria-hidden="true">
       <input id="f2" class="offscreen" type="file" accept="image/*" tabindex="-1" aria-hidden="true">
       <div id="hist" style="margin-top:14px"></div>
@@ -506,6 +507,7 @@ views.vehicle = (id) => {
     if(f){ pendingScan = f; go('recordForm', 'new:' + v.id); }
   }));
   $('manual').onclick = () => { pendingScan = null; go('recordForm', 'new:' + v.id); };
+  $('paste').onclick = () => { pendingScan = null; pendingPaste = true; go('recordForm', 'new:' + v.id); };
 };
 
 /* ---------- on-phone receipt reading ---------- */
@@ -561,11 +563,14 @@ views.recordForm = (arg) => {
   else if(kind === 'new'){ vid = rid; if(!vehicles.find(x => x.id === vid)){ show('home'); return; } }
   else { show('home'); return; }
   const v = vehicles.find(x => x.id === vid);
-  const token = ++scanToken, file = kind === 'new' ? pendingScan : null; pendingScan = null;
+  const token = ++scanToken, file = kind === 'new' ? pendingScan : null, pasteMode = kind === 'new' && pendingPaste; pendingScan = null; pendingPaste = false;
   const touched = {}; let photoBlob = null;
   app.innerHTML = `<div class="card"><h2>${rec ? 'Service record' : 'New service record'}</h2>
     <p class="note" style="margin-top:-4px" id="forv"></p>
     <div class="ocrbox" id="ocrbox" hidden><span id="ocrstat"></span> <button class="link" id="ocrcancel" type="button">Cancel</button></div>
+    ${kind === 'new' ? `<details class="raw" id="pastebox"${pasteMode ? ' open' : ''}><summary>Paste text copied from a receipt</summary>
+      <label for="pt" style="margin-top:8px">Paste it here</label><textarea id="pt" spellcheck="false"></textarea>
+      <button class="btn plain" id="pfill" type="button">Fill in the form</button></details>` : ''}
     <img class="pv" id="pv" alt="Receipt photo" hidden>
     <button class="btn plain" id="showphoto" type="button" hidden style="margin-bottom:14px">Show receipt photo</button>
     <form id="f" novalidate>
@@ -640,6 +645,17 @@ views.recordForm = (arg) => {
     })();
   }
 
+  if(kind === 'new'){
+    $('pfill').onclick = () => {
+      const t = $('pt').value;
+      if(!t.trim()){ say('Paste the receipt text first.', 'err'); return; }
+      say(''); $('ocrbox').hidden = false; $('ocrcancel').hidden = true;
+      applyParsed(ReceiptParser.parse(t), t);
+      $('pastebox').open = false;
+      $('sd').scrollIntoView({ block: 'center' });
+    };
+    if(pasteMode) setTimeout(() => $('pt').focus(), 0);
+  }
   $('showphoto').onclick = async () => {
     busy($('showphoto'), true, 'Loading...');
     try{
