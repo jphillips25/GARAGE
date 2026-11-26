@@ -1,10 +1,9 @@
-# Garage (web app) - login build
+# Garage (web app)
 
-Files: index.html (the app), config.js (YOUR two Supabase values), supabase.js (library), logo/icons, manifest.
+Upload everything in this folder to your GitHub repo (keep the ocr folder as a folder).
+config.js already has your Supabase address and public key.
 
-1. Upload all files to your GitHub repo (replace the old ones). Settings > Pages > main / root.
-2. Edit config.js on GitHub: paste Project URL and anon public key. Commit.
-3. Supabase > Authentication > URL Configuration:
-   - Site URL: your GitHub Pages address, e.g. https://yourname.github.io/garage/
-   - Redirect URLs: add the same address (with the trailing slash).
-4. Open the Pages address in Chrome. Sign up, confirm the email, log in.
+- index.html   the app
+- parser.js    turns the text read from a receipt into fields
+- ocr/         free receipt-reading software that runs on the phone (about 15 MB)
+- supabase.js  login and database library

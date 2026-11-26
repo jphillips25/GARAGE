@@ -12,13 +12,13 @@
 :root{
   --bg:#eef1f4; --card:#ffffff; --ink:#17222d; --muted:#586674; --line:#c9d1d8; --field:#f7f9fa;
   --band:#1b3347; --band-ink:#f3f6f9; --red:#a30000; --red-ink:#ffffff;
-  --good:#17703a; --bad:#a30000;
+  --good:#17703a; --bad:#a30000; --warn:#9a5a00;
   --display:"Barlow Condensed","Arial Narrow",Arial,sans-serif;
   --body:"Barlow",system-ui,-apple-system,"Segoe UI",sans-serif;
 }
 @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
   --bg:#0e151c; --card:#17212b; --ink:#e7ecf0; --muted:#97a5b1; --line:#34424f; --field:#101922;
-  --band:#0a1117; --red:#ef4444; --red-ink:#1a0505; --good:#4ade80; --bad:#f87171; color-scheme:dark}}
+  --band:#0a1117; --red:#ef4444; --red-ink:#1a0505; --good:#4ade80; --bad:#f87171; --warn:#fbbf24; color-scheme:dark}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 var(--body);
@@ -55,11 +55,24 @@ ol{margin:0 0 12px;padding-left:20px} li{margin-bottom:6px}
 .row2{display:flex;gap:10px}.row2>div,.row2>.btn{flex:1;min-width:0}
 .vcard{display:block;width:100%;text-align:left;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:12px;margin:0 0 10px;color:var(--ink);font:inherit;cursor:pointer}
 .vcard b{display:block;font-size:17px;overflow-wrap:anywhere}
-.vcard span{color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.vcard > span{display:block;color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.vcard .nextline{margin-top:4px}
 .vcard:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 dl.spec{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0 0 16px}
 dl.spec dt{color:var(--muted);font-size:14px}
 dl.spec dd{margin:0;overflow-wrap:anywhere}
+.chip{display:inline-block;padding:1px 9px;margin-left:4px;border:1px solid currentColor;border-radius:99px;font-size:13px;font-weight:600}
+.chip.good{color:var(--good)} .chip.warn{color:var(--warn)} .chip.bad{color:var(--bad)}
+textarea{display:block;width:100%;min-height:96px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);font:16px var(--body);margin:0 0 14px;resize:vertical}
+textarea:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.hint{font-size:13px;color:var(--muted);margin:-8px 0 12px;min-height:0}
+.hint.warn{color:var(--warn)}
+.hint:empty{display:none}
+.offscreen{position:fixed;left:-9999px;top:0;width:1px;height:1px;min-height:0;margin:0;padding:0;opacity:0}
+.pv{display:block;max-width:100%;max-height:240px;object-fit:contain;border:1px solid var(--line);border-radius:8px;margin:0 0 14px;background:var(--field)}
+.ocrbox{border:1px dashed var(--line);border-radius:8px;padding:10px 12px;margin:0 0 14px;font-size:15px}
+details.raw{margin:0 0 14px;font-size:14px;color:var(--muted)}
+details.raw pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.4 monospace;margin:8px 0 0}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -71,6 +84,8 @@ dl.spec dd{margin:0;overflow-wrap:anywhere}
 <main id="app" aria-live="polite"></main>
 
 <script src="supabase.js"></script>
+<script src="parser.js"></script>
+<script src="ocr/tesseract.min.js"></script>
 <script src="config.js"></script>
 <script>
 (function(){
@@ -80,9 +95,9 @@ const cfg = window.GARAGE_CONFIG || {};
 const configured = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)\/?$/i.test(cfg.SUPABASE_URL || '') && String(cfg.SUPABASE_ANON_KEY || '').length > 20 && !/PASTE_/.test(cfg.SUPABASE_ANON_KEY) && !/service_role|sb_secret_/.test(cfg.SUPABASE_ANON_KEY);
 const SITE = location.origin + location.pathname.replace(/index\.html$/, '');   // where email links come back to
 const MIN_PW = 8;
-const inApp = n => n === 'home' || n === 'vehicle' || n === 'vehicleForm';
+const inApp = n => n === 'home' || n === 'vehicle' || n === 'vehicleForm' || n === 'recordForm';
 
-let vehicles = [], loaded = false, pendingNotice = null;
+let vehicles = [], recordsByVehicle = {}, loaded = false, pendingNotice = null, pendingScan = null, scanToken = 0;
 let sb = null, current = null, recovering = /(^|[#&])type=recovery(&|$)/.test(location.hash), user = null;
 
 /* ---------- helpers ---------- */
@@ -295,11 +310,41 @@ const vTitle = v => v.nickname || vSpec(v);
 const vSub = v => (v.nickname ? vSpec(v) + ' · ' : '') + (v.current_mileage != null ? Number(v.current_mileage).toLocaleString() + ' mi' : 'No mileage yet');
 
 async function loadVehicles(){
-  const { data, error } = await sb.from('vehicles').select('*').order('created_at', { ascending: true });
-  if(error) throw error;
-  vehicles = data || []; loaded = true;
+  const [v, r] = await Promise.all([
+    sb.from('vehicles').select('*').order('created_at', { ascending: true }),
+    sb.from('service_records').select('*').order('service_date', { ascending: false, nullsFirst: false })
+  ]);
+  if(v.error) throw v.error;
+  if(r.error) throw r.error;
+  vehicles = v.data || [];
+  recordsByVehicle = {};
+  (r.data || []).forEach(x => { (recordsByVehicle[x.vehicle_id] = recordsByVehicle[x.vehicle_id] || []).push(x); });
+  loaded = true;
 }
 function mk(tag, cls, text){ const e = document.createElement(tag); if(cls) e.className = cls; if(text != null) e.textContent = text; return e; }
+
+const fmtDate = iso => { if(!iso) return ''; const d = new Date(iso + 'T12:00:00'); return isNaN(d) ? iso : d.toLocaleDateString(undefined, { year:'numeric', month:'short', day:'numeric' }); };
+const money = n => (n == null || n === '') ? '' : '$' + Number(n).toLocaleString(undefined, { minimumFractionDigits:2, maximumFractionDigits:2 });
+const miStr = n => n == null ? '' : Number(n).toLocaleString() + ' mi';
+const recordsOf = v => recordsByVehicle[v.id] || [];
+function findRecord(id){ for(const k in recordsByVehicle){ const r = recordsByVehicle[k].find(x => x.id === id); if(r) return r; } return null; }
+function newId(){
+  if(window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+}
+const CHIP = { bad:'Overdue', warn:'Due soon', good:'On track' };
+function nextDue(v){
+  const recs = recordsOf(v).filter(r => r.next_service_date || r.next_service_mileage != null);
+  if(!recs.length) return null;
+  recs.sort((a, b) => (b.service_date || '').localeCompare(a.service_date || '') || (b.created_at || '').localeCompare(a.created_at || ''));
+  const r = recs[0]; let days = null, miles = null;
+  if(r.next_service_date) days = Math.round((new Date(r.next_service_date + 'T12:00:00') - Date.now()) / 864e5);
+  if(r.next_service_mileage != null && v.current_mileage != null) miles = r.next_service_mileage - v.current_mileage;
+  const overdue = (days !== null && days < 0) || (miles !== null && miles <= 0);
+  const soon = !overdue && ((days !== null && days <= 30) || (miles !== null && miles <= 500));
+  const text = [r.next_service_mileage != null ? miStr(r.next_service_mileage) : '', r.next_service_date ? fmtDate(r.next_service_date) : ''].filter(Boolean).join(' or ');
+  return { r, days, miles, text, state: overdue ? 'bad' : soon ? 'warn' : 'good' };
+}
 
 function renderList(){
   const list = $('list'); if(!list) return;
@@ -308,6 +353,8 @@ function renderList(){
   vehicles.forEach(v => {
     const b = mk('button', 'vcard'); b.type = 'button';
     b.append(mk('b', null, vTitle(v)), mk('span', null, vSub(v)));
+    const nd = nextDue(v);
+    if(nd){ const line = mk('span', 'nextline', 'Next service: ' + nd.text); line.appendChild(mk('span', 'chip ' + nd.state, CHIP[nd.state])); b.appendChild(line); }
     b.onclick = () => go('vehicle', v.id);
     list.appendChild(b);
   });
@@ -327,7 +374,7 @@ views.home = (opts) => {
   $('out').onclick = async () => {
     busy($('out'), true, 'Logging out...');
     try{ await sb.auth.signOut(); }catch(e){}
-    user = null; vehicles = []; loaded = false; show('login');
+    user = null; vehicles = []; recordsByVehicle = {}; loaded = false; show('login');
   };
   if(loaded) renderList(); else $('list').appendChild(mk('p', 'note', 'Loading your vehicles...'));
   loadVehicles().then(() => { if(current === 'home') renderList(); }).catch(e => {
@@ -406,13 +453,37 @@ views.vehicle = (id) => {
       </div>
       <p class="msg" id="msg" role="status" style="margin-top:10px"></p>
     </div>
+    <div class="card" id="nextcard" hidden><h2>Next service</h2><p class="who" id="nexttxt"></p><p id="nextsub" class="note" style="margin:0"></p></div>
     <div class="card"><h2>Service history</h2>
-      <p class="note">No service records yet. Scanning receipts is the next step.</p></div>`;
+      <button class="btn primary" id="scan" type="button">Scan a receipt</button>
+      <div class="row2" style="margin-top:10px"><button class="btn" id="pick" type="button">Choose a photo</button><button class="btn" id="manual" type="button">Enter by hand</button></div>
+      <input id="f1" class="offscreen" type="file" accept="image/*" capture="environment" tabindex="-1" aria-hidden="true">
+      <input id="f2" class="offscreen" type="file" accept="image/*" tabindex="-1" aria-hidden="true">
+      <div id="hist" style="margin-top:14px"></div>
+    </div>`;
   $('t').textContent = vTitle(v);
   const spec = $('spec');
-  [['Year', v.year], ['Make', v.make], ['Model', v.model], ['VIN', v.vin],
-   ['Mileage', v.current_mileage != null ? Number(v.current_mileage).toLocaleString() + ' mi' : null]]
+  [['Year', v.year], ['Make', v.make], ['Model', v.model], ['VIN', v.vin], ['Mileage', v.current_mileage != null ? miStr(v.current_mileage) : null]]
     .forEach(([k, val]) => { if(val != null && val !== ''){ spec.append(mk('dt', null, k), mk('dd', null, String(val))); } });
+  const nd = nextDue(v);
+  if(nd){
+    $('nextcard').hidden = false; $('nexttxt').textContent = nd.text;
+    const bits = [];
+    if(nd.miles !== null) bits.push(nd.miles > 0 ? miStr(nd.miles) + ' to go' : miStr(-nd.miles) + ' past due');
+    if(nd.days !== null) bits.push(nd.days >= 0 ? nd.days + ' day' + (nd.days === 1 ? '' : 's') + ' left' : (-nd.days) + ' day' + (nd.days === -1 ? '' : 's') + ' overdue');
+    $('nextsub').textContent = bits.join(' · ');
+    $('nextsub').appendChild(mk('span', 'chip ' + nd.state, CHIP[nd.state]));
+  }
+  const hist = $('hist'), recs = recordsOf(v);
+  if(!recs.length) hist.appendChild(mk('p', 'note', 'No service records yet. Scan a receipt or enter one by hand.'));
+  recs.forEach(r => {
+    const b = mk('button', 'vcard'); b.type = 'button';
+    b.append(mk('b', null, [fmtDate(r.service_date), miStr(r.mileage)].filter(Boolean).join(' · ') || 'Service record'),
+             mk('span', null, [r.title || r.shop, money(r.total)].filter(Boolean).join(' · ')));
+    if(r.next_service_date || r.next_service_mileage != null) b.appendChild(mk('span', null, 'Next: ' + [miStr(r.next_service_mileage), fmtDate(r.next_service_date)].filter(Boolean).join(' or ')));
+    b.onclick = () => go('recordForm', 'edit:' + r.id);
+    hist.appendChild(b);
+  });
   $('back').onclick = () => back();
   $('edit').onclick = () => go('vehicleForm', v.id);
   $('del').onclick = () => { $('acts').hidden = true; $('confirm').hidden = false; };
@@ -420,12 +491,219 @@ views.vehicle = (id) => {
   $('yes').onclick = async () => {
     busy($('yes'), true, 'Deleting...'); say('');
     try{
+      const paths = recordsOf(v).map(r => r.receipt_path).filter(Boolean);
+      if(paths.length){ try{ await sb.storage.from('receipts').remove(paths); }catch(e){} }
       const { error } = await sb.from('vehicles').delete().eq('id', v.id);
       if(error) throw error;
-      vehicles = vehicles.filter(x => x.id !== v.id);
+      vehicles = vehicles.filter(x => x.id !== v.id); delete recordsByVehicle[v.id];
       back('Vehicle deleted.');
     }catch(e){ say(errText(e), 'err'); busy($('yes'), false, 'Yes, delete'); }
   };
+  $('scan').onclick = () => $('f1').click();
+  $('pick').onclick = () => $('f2').click();
+  ['f1', 'f2'].forEach(fid => $(fid).addEventListener('change', e => {
+    const f = e.target.files && e.target.files[0]; e.target.value = '';
+    if(f){ pendingScan = f; go('recordForm', 'new:' + v.id); }
+  }));
+  $('manual').onclick = () => { pendingScan = null; go('recordForm', 'new:' + v.id); };
+};
+
+/* ---------- on-phone receipt reading ---------- */
+let ocrWorker = null, ocrLoading = null, ocrProgress = () => {};
+function getWorker(){
+  if(ocrWorker) return Promise.resolve(ocrWorker);
+  if(ocrLoading) return ocrLoading;
+  if(typeof Tesseract === 'undefined') return Promise.reject(new Error('reader files did not load'));
+  ocrLoading = Tesseract.createWorker('eng', 1, {
+    workerPath: 'ocr/worker.min.js', corePath: 'ocr/core', langPath: 'ocr/lang',
+    logger: m => ocrProgress(m)
+  }).then(async w => { await w.setParameters({ tessedit_pageseg_mode: '4' }); ocrWorker = w; return w; })
+    .catch(e => { ocrLoading = null; throw e; });
+  return ocrLoading;
+}
+function resetWorker(){ const w = ocrWorker; ocrWorker = null; ocrLoading = null; if(w){ try{ w.terminate(); }catch(e){} } }
+
+function loadImg(file){
+  return new Promise((res, rej) => {
+    const u = URL.createObjectURL(file), im = new Image();
+    im.onload = () => { URL.revokeObjectURL(u); res(im); };
+    im.onerror = () => { URL.revokeObjectURL(u); rej(new Error('that file is not a readable image')); };
+    im.src = u;
+  });
+}
+/* Returns { ocr: canvas for the reader, upload: smaller JPEG to store with the record } */
+async function prepImage(file){
+  const im = await loadImg(file), w0 = im.naturalWidth, h0 = im.naturalHeight;
+  const s = Math.min(2, 2400 / Math.max(w0, h0)), w = Math.round(w0 * s), h = Math.round(h0 * s);
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(im, 0, 0, w, h);
+  const img = g.getImageData(0, 0, w, h), d = img.data, hist = new Uint32Array(256);
+  for(let i = 0; i < d.length; i += 4){ const y = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 | 0; d[i] = y; hist[y]++; }
+  const total = w * h; let acc = 0, lo = 0, hi = 255;
+  for(let k = 0; k < 256; k++){ acc += hist[k]; if(acc >= total * 0.01){ lo = k; break; } }
+  acc = 0; for(let k = 255; k >= 0; k--){ acc += hist[k]; if(acc >= total * 0.01){ hi = k; break; } }
+  const span = Math.max(40, hi - lo);
+  for(let i = 0; i < d.length; i += 4){ const v = Math.max(0, Math.min(255, (d[i] - lo) * 255 / span)); d[i] = d[i + 1] = d[i + 2] = v; }
+  g.putImageData(img, 0, 0);
+  const us = Math.min(1, 1400 / Math.max(w0, h0)), uc = document.createElement('canvas');
+  uc.width = Math.round(w0 * us); uc.height = Math.round(h0 * us);
+  const ug = uc.getContext('2d'); ug.fillStyle = '#fff'; ug.fillRect(0, 0, uc.width, uc.height); ug.drawImage(im, 0, 0, uc.width, uc.height);
+  const upload = await new Promise(r => uc.toBlob(r, 'image/jpeg', 0.7));
+  return { ocr: c, upload };
+}
+
+/* ---------- service record form ---------- */
+views.recordForm = (arg) => {
+  const [kind, rid] = String(arg || '').split(':');
+  let rec = null, vid = null;
+  if(kind === 'edit'){ rec = findRecord(rid); if(!rec){ show('home'); return; } vid = rec.vehicle_id; }
+  else if(kind === 'new'){ vid = rid; if(!vehicles.find(x => x.id === vid)){ show('home'); return; } }
+  else { show('home'); return; }
+  const v = vehicles.find(x => x.id === vid);
+  const token = ++scanToken, file = kind === 'new' ? pendingScan : null; pendingScan = null;
+  const touched = {}; let photoBlob = null;
+  app.innerHTML = `<div class="card"><h2>${rec ? 'Service record' : 'New service record'}</h2>
+    <p class="note" style="margin-top:-4px" id="forv"></p>
+    <div class="ocrbox" id="ocrbox" hidden><span id="ocrstat"></span> <button class="link" id="ocrcancel" type="button">Cancel</button></div>
+    <img class="pv" id="pv" alt="Receipt photo" hidden>
+    <button class="btn plain" id="showphoto" type="button" hidden style="margin-bottom:14px">Show receipt photo</button>
+    <form id="f" novalidate>
+      <label for="sd">Service date</label><input id="sd" type="date"><p class="hint" id="h-sd"></p>
+      <label for="sm">Mileage at service</label><input id="sm" inputmode="numeric" autocomplete="off"><p class="hint" id="h-sm"></p>
+      <label for="ss">Shop</label><input id="ss" type="text" maxlength="80" autocomplete="off"><p class="hint" id="h-ss"></p>
+      <label for="st">What was done</label><input id="st" type="text" maxlength="120" autocomplete="off">
+      <label for="si">Work and parts (one per line: description | cost)</label><textarea id="si" spellcheck="false"></textarea>
+      <label for="sc">Total ($)</label><input id="sc" inputmode="decimal" autocomplete="off"><p class="hint" id="h-sc"></p>
+      <label for="nd">Next service date</label><input id="nd" type="date"><p class="hint" id="h-nd"></p>
+      <label for="nm">Next service mileage</label><input id="nm" inputmode="numeric" autocomplete="off"><p class="hint" id="h-nm"></p>
+      <label for="sn">Notes</label><input id="sn" type="text" maxlength="300" autocomplete="off">
+      <details class="raw" id="raw" hidden><summary>Text read from the photo</summary><pre id="rawtext"></pre></details>
+      <p class="msg" id="msg" role="status"></p>
+      <button class="btn primary" id="go" type="submit">Save record</button>
+    </form>
+    <div class="links"><button class="link" id="cancel" type="button">Cancel</button>${rec ? '<button class="link" id="del" type="button" style="color:var(--bad)">Delete this record</button>' : ''}</div>
+    <div id="confirm" hidden style="margin-top:12px"><p>Delete this service record? This cannot be undone.</p>
+      <div class="row2"><button class="btn danger" id="yes" type="button">Yes, delete</button><button class="btn" id="no" type="button">Cancel</button></div></div>
+  </div>`;
+  $('forv').textContent = 'For ' + vTitle(v);
+  ['sd', 'sm', 'ss', 'st', 'si', 'sc', 'nd', 'nm', 'sn'].forEach(f => $(f).addEventListener('input', () => { touched[f] = true; }));
+  const setHint = (id, text, warn) => { const h = $('h-' + id); if(h){ h.textContent = text || ''; h.className = 'hint' + (warn ? ' warn' : ''); } };
+
+  if(rec){
+    $('sd').value = rec.service_date || ''; $('sm').value = rec.mileage != null ? rec.mileage : ''; $('ss').value = rec.shop || ''; $('st').value = rec.title || '';
+    $('si').value = (rec.items || []).map(i => i.description + (i.cost != null ? ' | ' + Number(i.cost).toFixed(2) : '')).join('\n');
+    $('sc').value = rec.total != null ? Number(rec.total).toFixed(2) : ''; $('nd').value = rec.next_service_date || ''; $('nm').value = rec.next_service_mileage != null ? rec.next_service_mileage : ''; $('sn').value = rec.notes || '';
+    if(rec.receipt_path) $('showphoto').hidden = false;
+  }
+
+  const stat = (t, err) => { const o = $('ocrstat'); o.textContent = t; o.style.color = err ? 'var(--bad)' : ''; };
+  function applyParsed(p, raw){
+    const setIf = (id, val) => { if(val == null || val === '' || touched[id]) return; $(id).value = val; };
+    setIf('sd', p.date); setIf('sm', p.mileage); setIf('ss', p.shop); setIf('st', p.title);
+    if(!touched.si && p.items.length) $('si').value = p.items.map(i => i.description + ' | ' + i.cost.toFixed(2)).join('\n');
+    setIf('sc', p.total != null ? p.total.toFixed(2) : null); setIf('nd', p.nextDate); setIf('nm', p.nextMileage);
+    setHint('sd', p.date ? '' : 'Not found. Pick the date from the receipt.', !p.date);
+    if(p.mileage == null) setHint('sm', 'Not found. Enter the odometer reading from the receipt.', true);
+    else if(v.current_mileage && Math.abs(p.mileage - v.current_mileage) / v.current_mileage > 0.25) setHint('sm', 'This is far from the vehicle’s mileage (' + miStr(v.current_mileage) + '). Check it.', true);
+    else setHint('sm', '');
+    setHint('ss', p.shop ? '' : 'Not found.', false);
+    setHint('sc', p.hints.total || (p.total == null ? 'Not found. Enter the total.' : ''), p.total == null || !!p.hints.total);
+    setHint('nd', p.nextDate ? (p.hints.nextDate || '') : 'No next-service date on the receipt. Leave blank if none.', !!p.hints.nextDate);
+    setHint('nm', p.nextMileage != null ? (p.hints.nextMileage || '') : (p.hints.nextMileage || 'No next-service mileage on the receipt. Leave blank if none.'), !!p.hints.nextMileage);
+    $('raw').hidden = false; $('rawtext').textContent = raw || '(nothing was read)';
+    const found = [p.date, p.mileage, p.total, p.nextDate, p.nextMileage].filter(x => x != null).length;
+    stat('Read ' + found + ' of 5 key details. Check every field, then save.');
+    $('ocrcancel').hidden = true;
+  }
+  if(file){
+    $('ocrbox').hidden = false; stat('Preparing the photo...');
+    ocrProgress = m => {
+      if(token !== scanToken || !m || typeof m.progress !== 'number') return;
+      const names = { 'loading tesseract core': 'Loading the reader', 'initializing tesseract': 'Starting the reader', 'loading language traineddata': 'Loading reading data (first time only)', 'initializing api': 'Starting the reader', 'recognizing text': 'Reading the receipt' };
+      stat((names[m.status] || 'Working') + '... ' + Math.round(m.progress * 100) + '%');
+    };
+    $('ocrcancel').onclick = () => { scanToken++; resetWorker(); stat('Reading cancelled. Fill in the details by hand.'); $('ocrcancel').hidden = true; };
+    (async () => {
+      try{
+        const prep = await prepImage(file); if(token !== scanToken) return;
+        photoBlob = prep.upload; $('pv').src = URL.createObjectURL(prep.upload); $('pv').hidden = false;
+        const w = await getWorker(); if(token !== scanToken) return;
+        const { data } = await w.recognize(prep.ocr); if(token !== scanToken || current !== 'recordForm') return;
+        applyParsed(ReceiptParser.parse(data.text || ''), data.text || '');
+      }catch(e){
+        if(token !== scanToken) return;
+        resetWorker();
+        stat('The photo reader could not finish (' + (e && e.message || e) + '). Fill in the details by hand.', true);
+        $('ocrcancel').hidden = true;
+      }
+    })();
+  }
+
+  $('showphoto').onclick = async () => {
+    busy($('showphoto'), true, 'Loading...');
+    try{
+      const { data, error } = await sb.storage.from('receipts').createSignedUrl(rec.receipt_path, 300);
+      if(error) throw error;
+      $('pv').src = data.signedUrl; $('pv').hidden = false; $('showphoto').hidden = true;
+    }catch(e){ say('Could not load the photo. ' + errText(e), 'err'); busy($('showphoto'), false, 'Show receipt photo'); }
+  };
+  $('cancel').onclick = () => { scanToken++; back(); };
+
+  const num = (txt) => { const t = String(txt).replace(/[$,\s]/g, ''); return t === '' ? null : (/^\d+(\.\d+)?$/.test(t) ? Number(t) : NaN); };
+  $('f').onsubmit = async ev => {
+    ev.preventDefault();
+    const date = $('sd').value, mileage = num($('sm').value), total = num($('sc').value), nm = num($('nm').value), nd = $('nd').value;
+    if(!date) return say('Pick the service date.', 'err');
+    if(Number.isNaN(mileage) || (mileage !== null && (!Number.isInteger(mileage) || mileage > 9999999))) return say('Mileage must be a whole number, like 84212.', 'err');
+    if(Number.isNaN(nm) || (nm !== null && (!Number.isInteger(nm) || nm > 9999999))) return say('Next service mileage must be a whole number.', 'err');
+    if(Number.isNaN(total) || (total !== null && total > 99999999)) return say('Total must be an amount, like 203.69.', 'err');
+    const items = [];
+    for(const line of $('si').value.split('\n').map(l => l.trim()).filter(Boolean)){
+      const m = /^(.*?)\s*\|\s*\$?\s*([\d,]*\.?\d+)\s*$/.exec(line) || /^(.*?[A-Za-z].*?)\s+\$?([\d,]+\.\d{2})\s*$/.exec(line);
+      if(m) items.push({ description: m[1].trim(), cost: Number(m[2].replace(/,/g, '')) }); else items.push({ description: line.replace(/\s*\|\s*$/, ''), cost: null });
+    }
+    const row = { service_date: date, mileage, shop: $('ss').value.trim() || null, title: $('st').value.trim() || null, items, total,
+                  next_service_date: nd || null, next_service_mileage: nm, notes: $('sn').value.trim() || null };
+    const goBtn = $('go'); busy(goBtn, true, 'Saving...'); say('');
+    let uploaded = null, photoNote = '';
+    try{
+      let id = rec ? rec.id : newId();
+      if(!rec){
+        row.id = id; row.vehicle_id = vid;
+        if(photoBlob){
+          const path = user.id + '/' + id + '.jpg';
+          try{
+            const up = await sb.storage.from('receipts').upload(path, photoBlob, { contentType: 'image/jpeg', upsert: true });
+            if(up.error) throw up.error; uploaded = path; row.receipt_path = path;
+          }catch(e){ photoNote = ' The photo could not be stored.'; }
+        }
+      }
+      const { error } = rec ? await sb.from('service_records').update(row).eq('id', id) : await sb.from('service_records').insert(row);
+      if(error){ if(uploaded){ try{ await sb.storage.from('receipts').remove([uploaded]); }catch(e){} } throw error; }
+      if(mileage !== null && (v.current_mileage == null || mileage > v.current_mileage)){
+        try{ await sb.from('vehicles').update({ current_mileage: mileage }).eq('id', v.id); }catch(e){}
+      }
+      scanToken++;
+      await loadVehicles().catch(() => { loaded = false; });
+      back((rec ? 'Record updated.' : 'Record saved.') + photoNote);
+    }catch(e){ say(errText(e), 'err'); busy(goBtn, false, 'Save record'); }
+  };
+
+  if(rec){
+    $('del').onclick = () => { $('confirm').hidden = false; $('del').hidden = true; };
+    $('no').onclick = () => { $('confirm').hidden = true; $('del').hidden = false; };
+    $('yes').onclick = async () => {
+      busy($('yes'), true, 'Deleting...'); say('');
+      try{
+        if(rec.receipt_path){ try{ await sb.storage.from('receipts').remove([rec.receipt_path]); }catch(e){} }
+        const { error } = await sb.from('service_records').delete().eq('id', rec.id);
+        if(error) throw error;
+        recordsByVehicle[vid] = recordsOf(v).filter(x => x.id !== rec.id);
+        back('Record deleted.');
+      }catch(e){ say(errText(e), 'err'); busy($('yes'), false, 'Yes, delete'); }
+    };
+  }
 };
 
 /* ---------- boot ---------- */
