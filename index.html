@@ -48,6 +48,18 @@ input:focus-visible,.btn:focus-visible,.link:focus-visible{outline:2px solid var
 .note{color:var(--muted);font-size:14px}
 .who{font:600 18px var(--body);overflow-wrap:anywhere}
 ol{margin:0 0 12px;padding-left:20px} li{margin-bottom:6px}
+.rowhead{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
+.rowhead h2{margin:0}
+.btn.small{min-height:40px;padding:0 14px;width:auto;flex:none}
+.btn.danger{color:var(--bad);border-color:var(--bad)}
+.row2{display:flex;gap:10px}.row2>div,.row2>.btn{flex:1;min-width:0}
+.vcard{display:block;width:100%;text-align:left;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:12px;margin:0 0 10px;color:var(--ink);font:inherit;cursor:pointer}
+.vcard b{display:block;font-size:17px;overflow-wrap:anywhere}
+.vcard span{color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.vcard:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+dl.spec{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0 0 16px}
+dl.spec dt{color:var(--muted);font-size:14px}
+dl.spec dd{margin:0;overflow-wrap:anywhere}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -68,7 +80,9 @@ const cfg = window.GARAGE_CONFIG || {};
 const configured = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)\/?$/i.test(cfg.SUPABASE_URL || '') && String(cfg.SUPABASE_ANON_KEY || '').length > 20 && !/PASTE_/.test(cfg.SUPABASE_ANON_KEY) && !/service_role|sb_secret_/.test(cfg.SUPABASE_ANON_KEY);
 const SITE = location.origin + location.pathname.replace(/index\.html$/, '');   // where email links come back to
 const MIN_PW = 8;
+const inApp = n => n === 'home' || n === 'vehicle' || n === 'vehicleForm';
 
+let vehicles = [], loaded = false, pendingNotice = null;
 let sb = null, current = null, recovering = /(^|[#&])type=recovery(&|$)/.test(location.hash), user = null;
 
 /* ---------- helpers ---------- */
@@ -96,7 +110,7 @@ function errText(e){
 
 /* ---------- views ---------- */
 const views = {};
-function show(name, arg){ current = name; views[name](arg); const f = app.querySelector('input'); if(f && name !== 'home') f.focus({preventScroll:true}); }
+function show(name, arg){ current = name; views[name](arg); const f = app.querySelector('input'); if(f && !inApp(name)) f.focus({preventScroll:true}); }
 
 views.setup = () => {
   app.innerHTML = `<div class="card"><h2>Setup needed</h2>
@@ -273,18 +287,144 @@ views.recovery = () => {
   };
 };
 
+/* ---------- vehicles ---------- */
+function go(name, arg){ history.pushState({ v:name, arg: typeof arg === 'string' ? arg : null }, ''); show(name, arg); }
+function back(notice){ pendingNotice = notice || null; history.back(); }
+const vSpec = v => [v.year, v.make, v.model].filter(Boolean).join(' ');
+const vTitle = v => v.nickname || vSpec(v);
+const vSub = v => (v.nickname ? vSpec(v) + ' · ' : '') + (v.current_mileage != null ? Number(v.current_mileage).toLocaleString() + ' mi' : 'No mileage yet');
+
+async function loadVehicles(){
+  const { data, error } = await sb.from('vehicles').select('*').order('created_at', { ascending: true });
+  if(error) throw error;
+  vehicles = data || []; loaded = true;
+}
+function mk(tag, cls, text){ const e = document.createElement(tag); if(cls) e.className = cls; if(text != null) e.textContent = text; return e; }
+
+function renderList(){
+  const list = $('list'); if(!list) return;
+  list.replaceChildren();
+  if(!vehicles.length){ list.appendChild(mk('p', 'note', 'No vehicles yet. Tap Add vehicle to enter your first one.')); return; }
+  vehicles.forEach(v => {
+    const b = mk('button', 'vcard'); b.type = 'button';
+    b.append(mk('b', null, vTitle(v)), mk('span', null, vSub(v)));
+    b.onclick = () => go('vehicle', v.id);
+    list.appendChild(b);
+  });
+}
+
 views.home = (opts) => {
-  app.innerHTML = `<div class="card"><h2>You're logged in</h2>
-    <p class="msg ok" id="msg" role="status"></p>
-    <label>Signed in as</label><p class="who" id="who"></p>
-    <p class="note">Vehicles and receipt scanning come next.</p>
-    <button class="btn plain" id="out" type="button">Log out</button></div>`;
+  app.innerHTML = `<div class="card">
+      <div class="rowhead"><h2>Your vehicles</h2><button class="btn primary small" id="add" type="button">Add vehicle</button></div>
+      <p class="msg" id="msg" role="status"></p>
+      <div id="list"></div>
+    </div>
+    <div class="card"><label>Signed in as</label><p class="who" id="who"></p>
+      <button class="btn plain" id="out" type="button">Log out</button></div>`;
   $('who').textContent = user && user.email || '';
   if(opts && opts.notice) say(opts.notice, 'ok');
+  $('add').onclick = () => go('vehicleForm', null);
   $('out').onclick = async () => {
     busy($('out'), true, 'Logging out...');
     try{ await sb.auth.signOut(); }catch(e){}
-    user = null; show('login');
+    user = null; vehicles = []; loaded = false; show('login');
+  };
+  if(loaded) renderList(); else $('list').appendChild(mk('p', 'note', 'Loading your vehicles...'));
+  loadVehicles().then(() => { if(current === 'home') renderList(); }).catch(e => {
+    if(current !== 'home') return;
+    const l = $('list'); l.replaceChildren();
+    l.appendChild(mk('p', 'msg err', 'Could not load your vehicles. ' + errText(e)));
+    const r = mk('button', 'btn plain', 'Try again'); r.type = 'button'; r.onclick = () => views.home(); l.appendChild(r);
+  });
+};
+
+views.vehicleForm = (id) => {
+  const v = id ? vehicles.find(x => x.id === id) : null;
+  if(id && !v){ show('home'); return; }
+  app.innerHTML = `<div class="card"><h2>${v ? 'Edit vehicle' : 'Add vehicle'}</h2>
+    <form id="f" novalidate>
+      <label for="nn">Nickname (optional)</label>
+      <input id="nn" type="text" maxlength="40" autocomplete="off">
+      <div class="row2">
+        <div><label for="yr">Year</label><input id="yr" inputmode="numeric" maxlength="4" autocomplete="off"></div>
+        <div><label for="mi">Current mileage</label><input id="mi" inputmode="numeric" autocomplete="off"></div>
+      </div>
+      <label for="mk">Make</label>
+      <input id="mk" type="text" maxlength="40" autocomplete="off">
+      <label for="md">Model</label>
+      <input id="md" type="text" maxlength="40" autocomplete="off">
+      <label for="vn">VIN (optional)</label>
+      <input id="vn" type="text" maxlength="17" autocapitalize="characters" autocomplete="off" spellcheck="false">
+      <p class="msg" id="msg" role="status"></p>
+      <button class="btn primary" id="go" type="submit">Save vehicle</button>
+    </form>
+    <div class="links"><button class="link" id="cancel" type="button">Cancel</button></div></div>`;
+  if(v){
+    $('nn').value = v.nickname || ''; $('yr').value = v.year != null ? v.year : ''; $('mi').value = v.current_mileage != null ? v.current_mileage : '';
+    $('mk').value = v.make || ''; $('md').value = v.model || ''; $('vn').value = v.vin || '';
+  }
+  $('cancel').onclick = () => back();
+  $('f').onsubmit = async ev => {
+    ev.preventDefault();
+    const nickname = $('nn').value.trim(), make = $('mk').value.trim(), model = $('md').value.trim();
+    const yrRaw = $('yr').value.trim(), miRaw = $('mi').value.replace(/[,\s]/g, ''), vin = $('vn').value.trim().toUpperCase();
+    if(!make || !model) return say('Make and model are required.', 'err');
+    let year = null;
+    if(yrRaw){
+      year = Number(yrRaw);
+      if(!/^\d{4}$/.test(yrRaw) || year < 1900 || year > new Date().getFullYear() + 1) return say('Enter a four-digit year, like 2008.', 'err');
+    }
+    let mileage = null;
+    if(miRaw){
+      if(!/^\d{1,7}$/.test(miRaw)) return say('Mileage must be a whole number, like 182400.', 'err');
+      mileage = Number(miRaw);
+    }
+    if(vin && !/^[A-HJ-NPR-Z0-9]{17}$/.test(vin)) return say('A VIN has 17 letters and numbers, with no I, O or Q. Leave it blank if unsure.', 'err');
+    const row = { nickname: nickname || null, year, make, model, vin: vin || null, current_mileage: mileage };
+    const goBtn = $('go'); busy(goBtn, true, 'Saving...'); say('');
+    try{
+      const { error } = v ? await sb.from('vehicles').update(row).eq('id', v.id) : await sb.from('vehicles').insert(row);
+      if(error) throw error;
+      loaded = false;
+      if(v) await loadVehicles().catch(() => {});
+      back(v ? 'Vehicle updated.' : 'Vehicle added.');
+    }catch(e){ say(errText(e), 'err'); busy(goBtn, false, 'Save vehicle'); }
+  };
+};
+
+views.vehicle = (id) => {
+  const v = vehicles.find(x => x.id === id);
+  if(!v){ show('home'); return; }
+  app.innerHTML = `<div class="card">
+      <div class="links" style="margin:0 0 6px"><button class="link" id="back" type="button">← All vehicles</button></div>
+      <h2 id="t"></h2>
+      <dl class="spec" id="spec"></dl>
+      <div class="row2" id="acts"><button class="btn" id="edit" type="button">Edit</button><button class="btn danger" id="del" type="button">Delete</button></div>
+      <div id="confirm" hidden>
+        <p>Delete this vehicle and all of its service records? This cannot be undone.</p>
+        <div class="row2"><button class="btn danger" id="yes" type="button">Yes, delete</button><button class="btn" id="no" type="button">Cancel</button></div>
+      </div>
+      <p class="msg" id="msg" role="status" style="margin-top:10px"></p>
+    </div>
+    <div class="card"><h2>Service history</h2>
+      <p class="note">No service records yet. Scanning receipts is the next step.</p></div>`;
+  $('t').textContent = vTitle(v);
+  const spec = $('spec');
+  [['Year', v.year], ['Make', v.make], ['Model', v.model], ['VIN', v.vin],
+   ['Mileage', v.current_mileage != null ? Number(v.current_mileage).toLocaleString() + ' mi' : null]]
+    .forEach(([k, val]) => { if(val != null && val !== ''){ spec.append(mk('dt', null, k), mk('dd', null, String(val))); } });
+  $('back').onclick = () => back();
+  $('edit').onclick = () => go('vehicleForm', v.id);
+  $('del').onclick = () => { $('acts').hidden = true; $('confirm').hidden = false; };
+  $('no').onclick = () => { $('confirm').hidden = true; $('acts').hidden = false; };
+  $('yes').onclick = async () => {
+    busy($('yes'), true, 'Deleting...'); say('');
+    try{
+      const { error } = await sb.from('vehicles').delete().eq('id', v.id);
+      if(error) throw error;
+      vehicles = vehicles.filter(x => x.id !== v.id);
+      back('Vehicle deleted.');
+    }catch(e){ say(errText(e), 'err'); busy($('yes'), false, 'Yes, delete'); }
   };
 };
 
@@ -318,12 +458,18 @@ sb.auth.onAuthStateChange((event, session) => {
   if(recovering){ if(current !== 'recovery' && current !== 'home') setTimeout(() => show('recovery'), 0); return; }
   if(session && session.user){
     user = session.user;
-    if(current !== 'home') setTimeout(() => show('home'), 0);
+    if(!inApp(current)) setTimeout(() => { history.replaceState({ v:'home', arg:null }, ''); show('home'); }, 0);
   } else if(event === 'SIGNED_OUT' || event === 'INITIAL_SESSION'){
     user = null;
     if(current !== 'login' && current !== 'signup' && current !== 'forgot' && current !== 'forgotEmail' && current !== 'checkEmail')
       setTimeout(() => show('login', bootNotice), 0);
   }
+});
+window.addEventListener('popstate', e => {
+  if(!user) return;
+  const st = e.state, n = pendingNotice; pendingNotice = null;
+  if(st && st.v && inApp(st.v) && st.v !== 'home'){ show(st.v, st.arg); if(n && current === 'vehicle') say(n, 'ok'); }
+  else show('home', n ? { notice: n } : undefined);
 });
 setTimeout(() => { if(!current) show('login', bootNotice); }, 4000);
 })();
