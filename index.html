@@ -68,6 +68,11 @@ textarea:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .hint{font-size:13px;color:var(--muted);margin:-8px 0 12px;min-height:0}
 .hint.warn{color:var(--warn)}
 .hint:empty{display:none}
+.chk{display:flex;align-items:center;gap:10px;margin:0 0 14px;font-size:16px;color:var(--ink);font-weight:500}
+.chk input{width:22px;min-height:22px;height:22px;margin:0}
+.oil{padding:0;border:0;background:none;cursor:default}
+.oilrow{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:6px;font-size:14px;color:var(--ink)}
+.oilrow small{display:block;color:var(--muted);font-size:12px}
 .offscreen{position:fixed;left:-9999px;top:0;width:1px;height:1px;min-height:0;margin:0;padding:0;opacity:0}
 .pv{display:block;max-width:100%;max-height:240px;object-fit:contain;border:1px solid var(--line);border-radius:8px;margin:0 0 14px;background:var(--field)}
 .ocrbox{border:1px dashed var(--line);border-radius:8px;padding:10px 12px;margin:0 0 14px;font-size:15px}
@@ -454,6 +459,7 @@ views.vehicle = (id) => {
       <p class="msg" id="msg" role="status" style="margin-top:10px"></p>
     </div>
     <div class="card" id="nextcard" hidden><h2>Next service</h2><p class="who" id="nexttxt"></p><p id="nextsub" class="note" style="margin:0"></p></div>
+    <div class="card"><h2>Oil change history</h2><div id="oilhist"></div></div>
     <div class="card"><h2>Service history</h2>
       <button class="btn primary" id="scan" type="button">Scan a receipt</button>
       <div class="row2" style="margin-top:10px"><button class="btn" id="pick" type="button">Choose a photo</button><button class="btn" id="manual" type="button">Enter by hand</button></div>
@@ -484,6 +490,16 @@ views.vehicle = (id) => {
     if(r.next_service_date || r.next_service_mileage != null) b.appendChild(mk('span', null, 'Next: ' + [miStr(r.next_service_mileage), fmtDate(r.next_service_date)].filter(Boolean).join(' or ')));
     b.onclick = () => go('recordForm', 'edit:' + r.id);
     hist.appendChild(b);
+  });
+  const oils = recs.filter(r => r.is_oil_change === true), oh = $('oilhist');
+  if(!oils.length) oh.appendChild(mk('p', 'note', 'No oil changes yet. Tick “This was an oil change” on a service record and it will appear here.'));
+  oils.forEach(r => {
+    const b = mk('button', 'vcard'); b.type = 'button';
+    const cell = (label, val) => { const d = mk('div'); d.append(mk('small', null, label), document.createTextNode(val || '—')); return d; };
+    const g = mk('div', 'oilrow');
+    g.append(cell('Service date', fmtDate(r.service_date)), cell('Mileage at service', r.mileage != null ? miStr(r.mileage) : ''),
+             cell('Next service date', fmtDate(r.next_service_date)), cell('Next service mileage', r.next_service_mileage != null ? miStr(r.next_service_mileage) : ''));
+    b.appendChild(g); b.onclick = () => go('recordForm', 'edit:' + r.id); oh.appendChild(b);
   });
   $('back').onclick = () => back();
   $('edit').onclick = () => go('vehicleForm', v.id);
@@ -571,17 +587,24 @@ views.recordForm = (arg) => {
     ${kind === 'new' ? `<details class="raw" id="pastebox"${pasteMode ? ' open' : ''}><summary>Paste text copied from a receipt</summary>
       <label for="pt" style="margin-top:8px">Paste it here</label><textarea id="pt" spellcheck="false"></textarea>
       <button class="btn plain" id="pfill" type="button">Fill in the form</button></details>` : ''}
+    <div class="row2"><button class="btn" id="take" type="button">Take a picture</button><button class="btn" id="choose" type="button">Load a picture</button></div>
+    <input id="g1" class="offscreen" type="file" accept="image/*" capture="environment" tabindex="-1" aria-hidden="true">
+    <input id="g2" class="offscreen" type="file" accept="image/*" tabindex="-1" aria-hidden="true">
+    <p class="hint" id="h-photo" style="margin-top:8px"></p>
     <img class="pv" id="pv" alt="Receipt photo" hidden>
     <button class="btn plain" id="showphoto" type="button" hidden style="margin-bottom:14px">Show receipt photo</button>
     <form id="f" novalidate>
       <label for="sd">Service date</label><input id="sd" type="date"><p class="hint" id="h-sd"></p>
       <label for="sm">Mileage at service</label><input id="sm" inputmode="numeric" autocomplete="off"><p class="hint" id="h-sm"></p>
       <label for="ss">Shop</label><input id="ss" type="text" maxlength="80" autocomplete="off"><p class="hint" id="h-ss"></p>
+      <label for="sa">Shop address</label><input id="sa" type="text" maxlength="160" autocomplete="off"><p class="hint" id="h-sa"></p>
+      <label for="sp">Shop phone number</label><input id="sp" type="tel" maxlength="30" autocomplete="off"><p class="hint" id="h-sp"></p>
       <label for="st">What was done</label><input id="st" type="text" maxlength="120" autocomplete="off">
       <label for="si">Work and parts (one per line: description | cost)</label><textarea id="si" spellcheck="false"></textarea>
       <label for="sc">Total ($)</label><input id="sc" inputmode="decimal" autocomplete="off"><p class="hint" id="h-sc"></p>
       <label for="nd">Next service date</label><input id="nd" type="date"><p class="hint" id="h-nd"></p>
       <label for="nm">Next service mileage</label><input id="nm" inputmode="numeric" autocomplete="off"><p class="hint" id="h-nm"></p>
+      <label class="chk" for="oc"><input id="oc" type="checkbox"> This was an oil change</label>
       <label for="sn">Notes</label><input id="sn" type="text" maxlength="300" autocomplete="off">
       <details class="raw" id="raw" hidden><summary>Text read from the photo</summary><pre id="rawtext"></pre></details>
       <p class="msg" id="msg" role="status"></p>
@@ -592,11 +615,11 @@ views.recordForm = (arg) => {
       <div class="row2"><button class="btn danger" id="yes" type="button">Yes, delete</button><button class="btn" id="no" type="button">Cancel</button></div></div>
   </div>`;
   $('forv').textContent = 'For ' + vTitle(v);
-  ['sd', 'sm', 'ss', 'st', 'si', 'sc', 'nd', 'nm', 'sn'].forEach(f => $(f).addEventListener('input', () => { touched[f] = true; }));
+  ['sd', 'sm', 'ss', 'sa', 'sp', 'st', 'si', 'sc', 'nd', 'nm', 'sn', 'oc'].forEach(f => $(f).addEventListener('input', () => { touched[f] = true; }));
   const setHint = (id, text, warn) => { const h = $('h-' + id); if(h){ h.textContent = text || ''; h.className = 'hint' + (warn ? ' warn' : ''); } };
 
   if(rec){
-    $('sd').value = rec.service_date || ''; $('sm').value = rec.mileage != null ? rec.mileage : ''; $('ss').value = rec.shop || ''; $('st').value = rec.title || '';
+    $('sd').value = rec.service_date || ''; $('sm').value = rec.mileage != null ? rec.mileage : ''; $('ss').value = rec.shop || ''; $('sa').value = rec.shop_address || ''; $('sp').value = rec.shop_phone || ''; $('oc').checked = rec.is_oil_change === true; $('st').value = rec.title || '';
     $('si').value = (rec.items || []).map(i => i.description + (i.cost != null ? ' | ' + Number(i.cost).toFixed(2) : '')).join('\n');
     $('sc').value = rec.total != null ? Number(rec.total).toFixed(2) : ''; $('nd').value = rec.next_service_date || ''; $('nm').value = rec.next_service_mileage != null ? rec.next_service_mileage : ''; $('sn').value = rec.notes || '';
     if(rec.receipt_path) $('showphoto').hidden = false;
@@ -605,7 +628,8 @@ views.recordForm = (arg) => {
   const stat = (t, err) => { const o = $('ocrstat'); o.textContent = t; o.style.color = err ? 'var(--bad)' : ''; };
   function applyParsed(p, raw){
     const setIf = (id, val) => { if(val == null || val === '' || touched[id]) return; $(id).value = val; };
-    setIf('sd', p.date); setIf('sm', p.mileage); setIf('ss', p.shop); setIf('st', p.title);
+    setIf('sd', p.date); setIf('sm', p.mileage); setIf('ss', p.shop); setIf('sa', p.address); setIf('sp', p.phone); setIf('st', p.title);
+    if(!touched.oc && p.isOil) $('oc').checked = true;
     if(!touched.si && p.items.length) $('si').value = p.items.map(i => i.description + ' | ' + i.cost.toFixed(2)).join('\n');
     setIf('sc', p.total != null ? p.total.toFixed(2) : null); setIf('nd', p.nextDate); setIf('nm', p.nextMileage);
     setHint('sd', p.date ? '' : 'Not found. Pick the date from the receipt.', !p.date);
@@ -621,8 +645,9 @@ views.recordForm = (arg) => {
     stat('Read ' + found + ' of 5 key details. Check every field, then save.');
     $('ocrcancel').hidden = true;
   }
-  if(file){
-    $('ocrbox').hidden = false; stat('Preparing the photo...');
+  function loadPhoto(file){
+    touched.photo = true; photoBlob = null;
+    $('ocrbox').hidden = false; $('ocrcancel').hidden = false; stat('Preparing the photo...');
     ocrProgress = m => {
       if(token !== scanToken || !m || typeof m.progress !== 'number') return;
       const names = { 'loading tesseract core': 'Loading the reader', 'initializing tesseract': 'Starting the reader', 'loading language traineddata': 'Loading reading data (first time only)', 'initializing api': 'Starting the reader', 'recognizing text': 'Reading the receipt' };
@@ -644,6 +669,10 @@ views.recordForm = (arg) => {
       }
     })();
   }
+  if(file) loadPhoto(file);
+  const chosen = inp => { const f = inp.files && inp.files[0]; if(!f) return; const copy = new File([f], f.name, { type: f.type }); inp.value = ''; loadPhoto(copy); };
+  $('take').onclick = () => $('g1').click(); $('choose').onclick = () => $('g2').click();
+  $('g1').onchange = () => chosen($('g1')); $('g2').onchange = () => chosen($('g2'));
 
   if(kind === 'new'){
     $('pfill').onclick = () => {
@@ -679,21 +708,19 @@ views.recordForm = (arg) => {
       const m = /^(.*?)\s*\|\s*\$?\s*([\d,]*\.?\d+)\s*$/.exec(line) || /^(.*?[A-Za-z].*?)\s+\$?([\d,]+\.\d{2})\s*$/.exec(line);
       if(m) items.push({ description: m[1].trim(), cost: Number(m[2].replace(/,/g, '')) }); else items.push({ description: line.replace(/\s*\|\s*$/, ''), cost: null });
     }
-    const row = { service_date: date, mileage, shop: $('ss').value.trim() || null, title: $('st').value.trim() || null, items, total,
+    const row = { service_date: date, mileage, shop: $('ss').value.trim() || null, shop_address: $('sa').value.trim() || null, shop_phone: $('sp').value.trim() || null, is_oil_change: $('oc').checked, title: $('st').value.trim() || null, items, total,
                   next_service_date: nd || null, next_service_mileage: nm, notes: $('sn').value.trim() || null };
     const goBtn = $('go'); busy(goBtn, true, 'Saving...'); say('');
     let uploaded = null, photoNote = '';
     try{
       let id = rec ? rec.id : newId();
-      if(!rec){
-        row.id = id; row.vehicle_id = vid;
-        if(photoBlob){
-          const path = user.id + '/' + id + '.jpg';
-          try{
-            const up = await sb.storage.from('receipts').upload(path, photoBlob, { contentType: 'image/jpeg', upsert: true });
-            if(up.error) throw up.error; uploaded = path; row.receipt_path = path;
-          }catch(e){ photoNote = ' The photo could not be stored.'; }
-        }
+      if(!rec){ row.id = id; row.vehicle_id = vid; }
+      if(photoBlob){
+        const path = user.id + '/' + id + '.jpg';
+        try{
+          const up = await sb.storage.from('receipts').upload(path, photoBlob, { contentType: 'image/jpeg', upsert: true });
+          if(up.error) throw up.error; uploaded = rec ? null : path; row.receipt_path = path;
+        }catch(e){ photoNote = ' The photo could not be stored.'; }
       }
       const { error } = rec ? await sb.from('service_records').update(row).eq('id', id) : await sb.from('service_records').insert(row);
       if(error){ if(uploaded){ try{ await sb.storage.from('receipts').remove([uploaded]); }catch(e){} } throw error; }

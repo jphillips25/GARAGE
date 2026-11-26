@@ -113,7 +113,7 @@
   function parse(raw){
     var text = fixDigits(String(raw || '').replace(/\r/g, ''));
     var lines = text.split('\n').map(function (l) { return l.replace(/\s+/g, ' ').trim(); });
-    var res = { shop: null, date: null, mileage: null, title: null, items: [], total: null, nextDate: null, nextMileage: null, notes: null, hints: {} };
+    var res = { shop: null, date: null, mileage: null, title: null, items: [], total: null, nextDate: null, nextMileage: null, notes: null, address: null, phone: null, isOil: false, hints: {} };
 
     /* ---- dates ---- */
     var serviceCands = [], nextDateFound = null, i, j, ds;
@@ -211,6 +211,23 @@
     };
     var shopLine = firstLines.filter(function (l) { return okShop(l) && SHOP_HINT.test(l); })[0] || firstLines.filter(okShop)[0];
     if (shopLine) { var sc = clean(shopLine); res.shop = sc === sc.toUpperCase() ? titleCase(sc) : sc; }
+
+    /* ---- address and phone ---- */
+    var STREET = /^\d{1,6}\s+[A-Za-z0-9 .'#-]+\b(st|street|ave|avenue|blvd|boulevard|rd|road|dr|drive|ln|lane|hwy|highway|way|ct|court|pkwy|parkway|pl|place|trl|trail|cir|circle)\b\.?/i;
+    for (i = 0; i < lines.length; i++) {
+      if (!lines[i] || !STREET.test(lines[i]) || findDates(lines[i]).length) continue;
+      var addr = clean(lines[i]).replace(/[\s,]+$/, '');
+      if (!/[A-Z]{2}\s+\d{5}/.test(addr) && lines[i + 1] && /^[A-Za-z .'-]+,?\s+[A-Z]{2}\.?\s+\d{5}(-\d{4})?\s*$/.test(clean(lines[i + 1]))) addr += ', ' + clean(lines[i + 1]);
+      res.address = addr; break;
+    }
+    var PH = /\(?\b\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/;
+    for (i = 0; i < lines.length && !res.phone; i++) {
+      if (/(tel|phone|ph\b|call)/i.test(lines[i]) && PH.test(lines[i])) res.phone = PH.exec(lines[i])[0];
+    }
+    if (!res.phone) for (i = 0; i < lines.length; i++) { if (PH.test(lines[i]) && !/fax/i.test(lines[i])) { res.phone = PH.exec(lines[i])[0]; break; } }
+
+    /* ---- oil change? ---- */
+    res.isOil = /oil\s*(and|&|\+)?\s*(filter\s*)?(change|service)|oil\s*(and|&)\s*filter|\blube\b.*\boil|\boil\b.*\blube\b|(synthetic|diesel|engine|motor)\s+oil|oil\s+filter|\boil\s+chg/i.test(res.items.map(function (it) { return it.description; }).concat(lines.slice(0, 40)).join('\n'));
 
     /* ---- title ---- */
     if (res.items.length) {
