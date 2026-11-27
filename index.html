@@ -68,6 +68,15 @@ textarea:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .hint{font-size:13px;color:var(--muted);margin:-8px 0 12px;min-height:0}
 .hint.warn{color:var(--warn)}
 .hint:empty{display:none}
+select{display:block;width:100%;min-height:48px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);font:16px var(--body);margin:0 0 14px}
+.btn[aria-pressed=true]{background:var(--red);border-color:var(--red);color:var(--red-ink)}
+.pop{position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;padding:16px;z-index:50;overflow:auto}
+.popbox{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;width:100%;max-width:480px;margin:auto}
+.popbox .btn{width:100%;margin-bottom:10px}
+.live{font:700 34px/1.1 var(--display);margin:0 0 4px}
+.sums{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 14px}
+.sums div{background:var(--field);border:1px solid var(--line);border-radius:8px;padding:8px;text-align:center;font:700 20px var(--body)}
+.sums small{display:block;color:var(--muted);font:500 12px var(--body)}
 .chk{display:flex;align-items:center;gap:10px;margin:0 0 14px;font-size:16px;color:var(--ink);font-weight:500}
 .chk input{width:22px;min-height:22px;height:22px;margin:0}
 .oil{padding:0;border:0;background:none;cursor:default}
@@ -90,6 +99,7 @@ details.raw pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.4 monosp
 
 <script src="supabase.js"></script>
 <script src="parser.js"></script>
+<script src="tracker.js"></script>
 <script src="ocr/tesseract.min.js"></script>
 <script src="config.js"></script>
 <script>
@@ -100,7 +110,7 @@ const cfg = window.GARAGE_CONFIG || {};
 const configured = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)\/?$/i.test(cfg.SUPABASE_URL || '') && String(cfg.SUPABASE_ANON_KEY || '').length > 20 && !/PASTE_/.test(cfg.SUPABASE_ANON_KEY) && !/service_role|sb_secret_/.test(cfg.SUPABASE_ANON_KEY);
 const SITE = location.origin + location.pathname.replace(/index\.html$/, '');   // where email links come back to
 const MIN_PW = 8;
-const inApp = n => n === 'home' || n === 'vehicle' || n === 'vehicleForm' || n === 'recordForm';
+const inApp = n => n === 'home' || n === 'vehicle' || n === 'vehicleForm' || n === 'recordForm' || n === 'trips';
 
 let vehicles = [], recordsByVehicle = {}, loaded = false, pendingNotice = null, pendingScan = null, pendingPaste = false, scanToken = 0;
 let sb = null, current = null, recovering = /(^|[#&])type=recovery(&|$)/.test(location.hash), user = null;
@@ -371,12 +381,16 @@ views.home = (opts) => {
       <p class="msg" id="msg" role="status"></p>
       <div id="list"></div>
     </div>
+    <div class="card"><h2>Mileage log</h2><p class="note" style="margin-top:-4px">Track trips and sort them into business and personal miles.</p>
+      <button class="btn primary" id="trips" type="button">Open mileage log</button></div>
     <div class="card"><label>Signed in as</label><p class="who" id="who"></p>
       <button class="btn plain" id="out" type="button">Log out</button></div>`;
   $('who').textContent = user && user.email || '';
   if(opts && opts.notice) say(opts.notice, 'ok');
   $('add').onclick = () => go('vehicleForm', null);
+  $('trips').onclick = () => go('trips');
   $('out').onclick = async () => {
+    setWatch(false); trk.drv = null; trk.pop = null; renderPop(); trips = []; tripsLoaded = false; syncLoc();
     busy($('out'), true, 'Logging out...');
     try{ await sb.auth.signOut(); }catch(e){}
     user = null; vehicles = []; recordsByVehicle = {}; loaded = false; show('login');
@@ -747,6 +761,281 @@ views.recordForm = (arg) => {
       }catch(e){ say(errText(e), 'err'); busy($('yes'), false, 'Yes, delete'); }
     };
   }
+};
+
+
+/* ---------- mileage tracker ---------- */
+let trips = [], tripsLoaded = false;
+const tf = { veh: 'all', period: 'month' };
+const trk = { watch: false, drv: null, man: null, det: null, live: 0, err: '', note: '', locOn: false, pop: null, wake: null };
+const lastVeh = { get(){ try{ return localStorage.getItem('garage.lastVehicle'); }catch(e){ return null; } }, set(id){ try{ localStorage.setItem('garage.lastVehicle', id); }catch(e){} } };
+// Location source. The Android app supplies its own as window.GARAGE_LOCATION; the browser uses this one.
+const loc = window.GARAGE_LOCATION || {
+  id: null,
+  start(cb, err){
+    if(!navigator.geolocation){ err('This browser cannot read your location.'); return; }
+    this.id = navigator.geolocation.watchPosition(p => cb({ t: p.timestamp, lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, speed: p.coords.speed }),
+      e => err(e && e.code === 1 ? 'Location is blocked. Allow location for this site in Chrome, then try again.' : 'Could not read your location.'),
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+  },
+  stop(){ if(this.id !== null && navigator.geolocation) navigator.geolocation.clearWatch(this.id); this.id = null; }
+};
+async function loadTrips(){
+  const { data, error } = await sb.from('trips').select('*').order('started_at', { ascending: false }).limit(2000);
+  if(error) throw error;
+  trips = data || []; tripsLoaded = true;
+}
+const vById = id => vehicles.find(x => x.id === id);
+const vName = id => { const v = vById(id); return v ? vTitle(v) : 'Unknown vehicle'; };
+const fmtMiles = n => (Math.round(Number(n || 0) * 10) / 10).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' mi';
+const fmtWhen = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); };
+
+function locNeeded(){ return trk.watch || !!(trk.drv && trk.drv.manual); }
+async function wake(on){
+  try{
+    if(on){ if(navigator.wakeLock && !trk.wake) trk.wake = await navigator.wakeLock.request('screen'); }
+    else if(trk.wake){ await trk.wake.release(); trk.wake = null; }
+  }catch(e){}
+}
+function syncLoc(){
+  const need = locNeeded();
+  if(need && !trk.locOn){
+    trk.locOn = true; trk.err = '';
+    loc.start(onFix, m => { trk.err = m; trk.locOn = false; trk.watch = false; trk.det = null; if(trk.drv && trk.drv.manual){ trk.drv = null; trk.man = null; } try{ loc.stop(); }catch(e){} wake(false); updateTrack(); });
+    wake(true);
+  }else if(!need && trk.locOn){ trk.locOn = false; loc.stop(); wake(false); }
+}
+function onFix(f){
+  if(trk.drv && trk.drv.manual){ trk.man.add(f); trk.live = trk.man.meters; }
+  else if(trk.det){ trk.det.feed(f); trk.live = trk.det.driving ? trk.det.meters : 0; }
+  updateTrack();
+}
+function makeDet(){
+  return Tracker.createDetector({}, {
+    start: ev => {
+      if(trk.drv) return;
+      trk.drv = { startT: ev.t, vehicleId: null, manual: false, ignored: false };
+      if(!loaded){ loadVehicles().then(renderPop).catch(() => {}); }
+      if(!tripsLoaded) loadTrips().catch(() => {});
+      trk.pop = { kind: 'vehicle' }; renderPop(); updateTrack();
+    },
+    end: ev => { if(trk.drv && !trk.drv.manual) finishTrip(ev.meters, ev.startT, ev.endT, true); }
+  });
+}
+function setWatch(on){
+  if(on){ if(!trk.det) trk.det = makeDet(); trk.watch = true; }
+  else{ trk.watch = false; trk.det = null; if(trk.drv && !trk.drv.manual){ trk.drv = null; if(trk.pop && trk.pop.kind === 'vehicle') trk.pop = null; renderPop(); } trk.live = trk.drv ? trk.live : 0; }
+  syncLoc(); updateTrack();
+}
+function startManual(vid){
+  trk.drv = { startT: Date.now(), vehicleId: vid, manual: true }; trk.man = Tracker.createAccumulator(); trk.live = 0; trk.note = '';
+  lastVeh.set(vid); if(!tripsLoaded) loadTrips().catch(() => {});
+  syncLoc(); updateTrack();
+}
+function stopTrip(){
+  if(!trk.drv) return;
+  if(trk.drv.manual){ finishTrip(trk.man ? trk.man.meters : 0, trk.drv.startT, Date.now(), false); }
+  else if(trk.det){ const e = trk.det.stop(); if(!e.length){ trk.drv = null; renderPop(); } }
+  syncLoc(); updateTrack();
+}
+function finishTrip(meters, startT, endT, auto){
+  const d = trk.drv; trk.drv = null; trk.man = null; trk.live = 0;
+  const miles = meters / Tracker.M_PER_MI;
+  if(d && d.ignored){ trk.pop = null; renderPop(); updateTrack(); return; }
+  if(miles < 0.1){ trk.pop = null; trk.note = auto ? '' : 'No movement was recorded, so nothing was saved.'; renderPop(); updateTrack(); return; }
+  trk.note = '';
+  trk.pop = { kind: 'end', vehicleId: d && d.vehicleId || lastVeh.get(), startT, endT, miles, auto: !!auto, cat: null };
+  if(!tripsLoaded) loadTrips().then(renderPop).catch(() => {});
+  renderPop(); updateTrack();
+}
+setInterval(() => { if(trk.det && trk.det.driving) trk.det.check(Date.now()); }, 30000);
+
+function catButtons(box, p, sugg){
+  const row = mk('div', 'row2'); box.appendChild(row);
+  const bb = mk('button', 'btn', 'Business'), pb = mk('button', 'btn', 'Personal'); bb.type = pb.type = 'button';
+  const paint = () => { bb.setAttribute('aria-pressed', String(p.cat === 'business')); pb.setAttribute('aria-pressed', String(p.cat === 'personal')); };
+  bb.onclick = () => { p.cat = 'business'; paint(); }; pb.onclick = () => { p.cat = 'personal'; paint(); };
+  row.append(bb, pb); paint();
+  if(sugg) box.appendChild(mk('p', 'note', 'Suggested: ' + sugg.category + '. ' + sugg.reason));
+}
+function vehicleSelect(box, id, sel){
+  const s = mk('select'); s.id = id;
+  vehicles.forEach(v => { const o = mk('option', null, vTitle(v)); o.value = v.id; s.appendChild(o); });
+  if(sel && vById(sel)) s.value = sel;
+  box.appendChild(s); return s;
+}
+async function savePop(p, btn, status){
+  const msg = document.getElementById('p-msg'), pu = document.getElementById('p-purpose'), vs = document.getElementById('p-veh');
+  const vid = vs ? vs.value : p.vehicleId;
+  if(!vid){ msg.textContent = 'Pick a vehicle.'; msg.className = 'msg err'; return; }
+  const cat = status === 'unsorted' ? 'unsorted' : p.cat;
+  if(!cat){ msg.textContent = 'Choose Business or Personal, or tap Decide later.'; msg.className = 'msg err'; return; }
+  const row = { vehicle_id: vid, category: cat, purpose: pu && pu.value.trim() || null };
+  btn.disabled = true; msg.textContent = ''; msg.className = 'msg';
+  try{
+    if(p.kind === 'edit'){ const { error } = await sb.from('trips').update(row).eq('id', p.trip.id); if(error) throw error; }
+    else{
+      Object.assign(row, { started_at: new Date(p.startT).toISOString(), ended_at: new Date(p.endT).toISOString(), miles: Math.round(p.miles * 100) / 100, source: p.auto ? 'auto' : 'manual' });
+      const { error } = await sb.from('trips').insert(row); if(error) throw error;
+    }
+    trk.pop = null; renderPop();
+    await loadTrips().catch(() => {});
+    if(current === 'trips') renderTripList();
+  }catch(e){ btn.disabled = false; msg.textContent = 'Could not save the trip. ' + errText(e); msg.className = 'msg err'; }
+}
+function renderPop(){
+  const old = document.getElementById('pop'), p = trk.pop;
+  if(!p){ if(old) old.remove(); return; }
+  const keep = old && old.dataset.kind === p.kind && old.dataset.key === String(p.startT || p.trip && p.trip.id || '') ? old : null;
+  if(keep && p.kind !== 'vehicle' && !p.rerender) return;           // do not wipe what is being typed
+  if(old) old.remove();
+  const el = mk('div', 'pop'); el.id = 'pop'; el.dataset.kind = p.kind; el.dataset.key = String(p.startT || p.trip && p.trip.id || '');
+  el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true');
+  const box = mk('div', 'popbox'); el.appendChild(box); document.body.appendChild(el);
+  const first = () => { const b = box.querySelector('button, select'); if(b) b.focus({ preventScroll: true }); };
+  if(p.kind === 'vehicle'){
+    box.appendChild(mk('h2', null, 'Driving detected'));
+    box.appendChild(mk('p', 'who', 'Which vehicle are you driving?'));
+    if(!vehicles.length){ box.appendChild(mk('p', 'note', loaded ? 'You have no vehicles yet. Add one first.' : 'Loading your vehicles...')); }
+    const order = vehicles.slice().sort((a, b) => (b.id === lastVeh.get()) - (a.id === lastVeh.get()));
+    order.forEach(v => { const b = mk('button', 'btn primary', vTitle(v)); b.type = 'button'; b.onclick = () => { if(trk.drv) trk.drv.vehicleId = v.id; lastVeh.set(v.id); trk.pop = null; renderPop(); updateTrack(); }; box.appendChild(b); });
+    const no = mk('button', 'btn plain', 'I am not driving'); no.type = 'button';
+    no.onclick = () => { if(trk.drv) trk.drv.ignored = true; trk.pop = null; renderPop(); updateTrack(); };
+    box.appendChild(no); first(); return;
+  }
+  // end of trip, or editing a saved trip
+  const edit = p.kind === 'edit';
+  if(edit){ p.vehicleId = p.trip.vehicle_id; if(p.cat === undefined) p.cat = p.trip.category === 'unsorted' ? null : p.trip.category; }
+  box.appendChild(mk('h2', null, edit ? 'Trip' : 'Trip finished'));
+  box.appendChild(mk('p', 'live', fmtMiles(edit ? p.trip.miles : p.miles)));
+  box.appendChild(mk('p', 'note', fmtWhen(edit ? p.trip.started_at : p.startT)));
+  box.appendChild(mk('label', null, 'Vehicle')).htmlFor = 'p-veh';
+  vehicleSelect(box, 'p-veh', p.vehicleId);
+  let sugg = null;
+  if(!edit && !p.cat){ sugg = Tracker.suggestCategory(trips, p.vehicleId, p.startT); p.cat = sugg.category; }
+  box.appendChild(mk('label', null, 'Was this business or personal?'));
+  catButtons(box, p, sugg);
+  const lab = mk('label', null, 'Purpose (optional)'); lab.htmlFor = 'p-purpose'; box.appendChild(lab);
+  const pu = mk('input'); pu.id = 'p-purpose'; pu.type = 'text'; pu.maxLength = 120; pu.autocomplete = 'off'; pu.value = edit ? (p.trip.purpose || '') : ''; box.appendChild(pu);
+  const msg = mk('p', 'msg'); msg.id = 'p-msg'; msg.setAttribute('role', 'status'); box.appendChild(msg);
+  const save = mk('button', 'btn primary', edit ? 'Save changes' : 'Save trip'); save.type = 'button'; save.onclick = () => savePop(p, save, 'ok'); box.appendChild(save);
+  if(!edit){
+    const later = mk('button', 'btn plain', 'Decide later'); later.type = 'button'; later.onclick = () => savePop(p, later, 'unsorted'); box.appendChild(later);
+    const dis = mk('button', 'btn danger', 'Discard this trip'); dis.type = 'button'; dis.onclick = () => { trk.pop = null; renderPop(); }; box.appendChild(dis);
+  }else{
+    const del = mk('button', 'btn danger', 'Delete trip'); del.type = 'button';
+    del.onclick = async () => {
+      if(del.dataset.sure !== '1'){ del.dataset.sure = '1'; del.textContent = 'Tap again to delete'; return; }
+      del.disabled = true;
+      try{ const { error } = await sb.from('trips').delete().eq('id', p.trip.id); if(error) throw error; trk.pop = null; renderPop(); await loadTrips().catch(() => {}); if(current === 'trips') renderTripList(); }
+      catch(e){ del.disabled = false; msg.textContent = 'Could not delete. ' + errText(e); msg.className = 'msg err'; }
+    };
+    box.appendChild(del);
+    const cl = mk('button', 'btn plain', 'Close'); cl.type = 'button'; cl.onclick = () => { trk.pop = null; renderPop(); }; box.appendChild(cl);
+  }
+  first();
+}
+
+function periodStart(per){
+  const n = new Date();
+  if(per === 'month') return [new Date(n.getFullYear(), n.getMonth(), 1), null];
+  if(per === 'last') return [new Date(n.getFullYear(), n.getMonth() - 1, 1), new Date(n.getFullYear(), n.getMonth(), 1)];
+  if(per === 'year') return [new Date(n.getFullYear(), 0, 1), null];
+  return [null, null];
+}
+function filteredTrips(){
+  const [a, b] = periodStart(tf.period);
+  return trips.filter(t => (tf.veh === 'all' || t.vehicle_id === tf.veh) && (!a || new Date(t.started_at) >= a) && (!b || new Date(t.started_at) < b));
+}
+function renderTripList(){
+  const box = document.getElementById('tl'); if(!box) return;
+  const list = filteredTrips(), sum = { business: 0, personal: 0, unsorted: 0 };
+  list.forEach(t => { sum[t.category] = (sum[t.category] || 0) + Number(t.miles); });
+  const s = document.getElementById('tsum'); s.replaceChildren();
+  [['Business', sum.business], ['Personal', sum.personal], ['Unsorted', sum.unsorted]].forEach(([k, v]) => { const d = mk('div', null, fmtMiles(v)); d.appendChild(mk('small', null, k)); s.appendChild(d); });
+  box.replaceChildren();
+  if(!tripsLoaded){ box.appendChild(mk('p', 'note', 'Loading trips...')); return; }
+  if(!list.length) box.appendChild(mk('p', 'note', 'No trips in this period yet.'));
+  list.forEach(t => {
+    const b = mk('button', 'vcard'); b.type = 'button';
+    b.append(mk('b', null, fmtWhen(t.started_at) + ' · ' + fmtMiles(t.miles)));
+    const sp = mk('span', null, vName(t.vehicle_id) + ' '); sp.appendChild(mk('span', 'chip ' + (t.category === 'business' ? 'good' : t.category === 'unsorted' ? 'warn' : ''), t.category === 'unsorted' ? 'Unsorted' : t.category === 'business' ? 'Business' : 'Personal'));
+    b.appendChild(sp);
+    if(t.purpose) b.appendChild(mk('span', null, t.purpose));
+    b.onclick = () => { trk.pop = { kind: 'edit', trip: t, rerender: true }; renderPop(); trk.pop.rerender = false; };
+    box.appendChild(b);
+  });
+  document.getElementById('texp').hidden = !list.length;
+}
+function exportCsv(){
+  const q = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+  const rows = [['Date', 'Start', 'End', 'Vehicle', 'Miles', 'Category', 'Purpose']].concat(filteredTrips().slice().reverse().map(t => {
+    const a = new Date(t.started_at), e = t.ended_at ? new Date(t.ended_at) : null;
+    return [a.toLocaleDateString(), a.toLocaleTimeString(), e ? e.toLocaleTimeString() : '', vName(t.vehicle_id), Number(t.miles).toFixed(2), t.category, t.purpose || ''];
+  }));
+  const blob = new Blob([rows.map(r => r.map(q).join(',')).join('\r\n')], { type: 'text/csv' });
+  const a = mk('a'); a.href = URL.createObjectURL(blob); a.download = 'mileage-log.csv'; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function updateTrack(){
+  const st = document.getElementById('tstart'); if(!st) return;
+  const d = trk.drv, active = !!d;
+  document.getElementById('tidle').hidden = active;
+  document.getElementById('tactive').hidden = !active;
+  document.getElementById('tw').checked = trk.watch;
+  const e = document.getElementById('terr'); e.textContent = trk.err || trk.note || ''; e.className = 'msg' + (trk.err ? ' err' : '');
+  if(active){
+    document.getElementById('tlive').textContent = fmtMiles(trk.live / Tracker.M_PER_MI);
+    document.getElementById('tveh').textContent = d.vehicleId ? vName(d.vehicleId) : (d.ignored ? 'Not your trip' : 'Which vehicle?');
+    document.getElementById('tkind').textContent = d.manual ? 'Trip in progress' : 'Driving detected';
+  }
+  document.getElementById('twnote').textContent = trk.watch ? (trk.det && trk.det.driving ? 'Driving. Tracking miles.' : 'Watching for driving. Keep this screen on.') : 'Browsers cannot watch for driving in the background. The Android app can.';
+}
+views.trips = () => {
+  app.innerHTML = `<div class="card">
+      <div class="links" style="margin:0 0 6px"><button class="link" id="back" type="button">← All vehicles</button></div>
+      <h2>Drive tracker</h2>
+      <p class="msg" id="terr" role="status"></p>
+      <div id="tidle">
+        <label for="tv">Vehicle</label><select id="tv"></select>
+        <button class="btn primary" id="tstart" type="button">Start trip</button>
+      </div>
+      <div id="tactive" hidden>
+        <p class="note" id="tkind" style="margin:0"></p>
+        <p class="live" id="tlive">0.0 mi</p><p class="who" id="tveh"></p>
+        <button class="btn danger" id="tstop" type="button" style="width:100%;margin-top:10px">Stop trip</button>
+      </div>
+      <label class="chk" for="tw" style="margin-top:14px"><input id="tw" type="checkbox"> Watch for driving and ask me which vehicle</label>
+      <p class="note" id="twnote" style="margin:0"></p>
+    </div>
+    <div class="card"><h2>Trips</h2>
+      <div class="row2"><div><label for="tfv">Vehicle</label><select id="tfv"></select></div>
+        <div><label for="tfp">Period</label><select id="tfp"><option value="month">This month</option><option value="last">Last month</option><option value="year">This year</option><option value="all">All time</option></select></div></div>
+      <div class="sums" id="tsum"></div>
+      <div id="tl"></div>
+      <button class="btn plain" id="texp" type="button" hidden>Download as spreadsheet (CSV)</button>
+    </div>`;
+  const fill = () => {
+    const tv = $('tv'), tfv = $('tfv'), keep = tv.value || lastVeh.get(); tv.replaceChildren(); tfv.replaceChildren();
+    const all = mk('option', null, 'All vehicles'); all.value = 'all'; tfv.appendChild(all);
+    vehicles.forEach(v => { const o = mk('option', null, vTitle(v)); o.value = v.id; tv.appendChild(o); const o2 = mk('option', null, vTitle(v)); o2.value = v.id; tfv.appendChild(o2); });
+    if(keep && vById(keep)) tv.value = keep; tfv.value = vById(tf.veh) ? tf.veh : 'all';
+    $('tstart').disabled = !vehicles.length;
+    if(loaded && !vehicles.length) $('terr').textContent = 'Add a vehicle first, then come back here.';
+  };
+  $('tfp').value = tf.period;
+  fill(); if(!loaded) loadVehicles().then(() => { if(current === 'trips'){ fill(); renderTripList(); } }).catch(e => { if(current === 'trips') say('Could not load your vehicles. ' + errText(e), 'err'); });
+  $('back').onclick = () => back();
+  $('tstart').onclick = () => { if($('tv').value) startManual($('tv').value); };
+  $('tstop').onclick = stopTrip;
+  $('tw').onchange = () => setWatch($('tw').checked);
+  $('tfv').onchange = () => { tf.veh = $('tfv').value; renderTripList(); };
+  $('tfp').onchange = () => { tf.period = $('tfp').value; renderTripList(); };
+  $('texp').onclick = exportCsv;
+  renderTripList(); updateTrack();
+  loadTrips().then(() => { if(current === 'trips') renderTripList(); }).catch(e => {
+    if(current === 'trips') $('tl').replaceChildren(mk('p', 'msg err', 'Could not load trips. ' + errText(e) + ' If this says the table does not exist, run the database update 3 file in Supabase.'));
+  });
 };
 
 /* ---------- boot ---------- */
