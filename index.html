@@ -770,7 +770,26 @@ const tf = { veh: 'all', period: 'month' };
 const trk = { watch: false, drv: null, man: null, det: null, live: 0, err: '', note: '', locOn: false, pop: null, wake: null };
 const lastVeh = { get(){ try{ return localStorage.getItem('garage.lastVehicle'); }catch(e){ return null; } }, set(id){ try{ localStorage.setItem('garage.lastVehicle', id); }catch(e){} } };
 // Location source. The Android app supplies its own as window.GARAGE_LOCATION; the browser uses this one.
-const loc = window.GARAGE_LOCATION || {
+const CAP = window.Capacitor, isNative = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
+const nat = n => (isNative && CAP.Plugins && CAP.Plugins[n]) || null;
+// Android app: keeps watching with the screen off (foreground service with a small status notification).
+const nativeLoc = {
+  id: null, stopped: false,
+  start(cb, err){
+    const BG = nat('BackgroundGeolocation');
+    if(!BG){ err('The background location part is missing from this app build.'); return; }
+    this.stopped = false;
+    BG.addWatcher({ backgroundTitle: 'Garage is watching for driving', backgroundMessage: 'Open the app to choose your vehicle.', requestPermissions: true, stale: false, distanceFilter: 8 },
+      (l, e) => {
+        if(e){ err(e.code === 'NOT_AUTHORIZED' ? 'Location is off for this app. Tap Phone settings and choose "Allow all the time".' : 'Could not read your location.'); return; }
+        if(!l) return;
+        cb({ t: l.time || Date.now(), lat: l.latitude, lon: l.longitude, acc: l.accuracy, speed: (typeof l.speed === 'number' && l.speed >= 0) ? l.speed : null });
+      }).then(id => { this.id = id; if(this.stopped){ BG.removeWatcher({ id }); this.id = null; } })
+      .catch(() => err('Could not start location tracking.'));
+  },
+  stop(){ const BG = nat('BackgroundGeolocation'); this.stopped = true; if(BG && this.id){ BG.removeWatcher({ id: this.id }); this.id = null; } }
+};
+const loc = window.GARAGE_LOCATION || (nat('BackgroundGeolocation') ? nativeLoc : {
   id: null,
   start(cb, err){
     if(!navigator.geolocation){ err('This browser cannot read your location.'); return; }
@@ -779,7 +798,16 @@ const loc = window.GARAGE_LOCATION || {
       { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
   },
   stop(){ if(this.id !== null && navigator.geolocation) navigator.geolocation.clearWatch(this.id); this.id = null; }
-};
+});
+async function prepNotify(){
+  const LN = nat('LocalNotifications'); if(!LN) return;
+  try{ await LN.requestPermissions(); await LN.createChannel({ id: 'drive', name: 'Driving alerts', importance: 5, visibility: 1, vibration: true }); }catch(e){}
+}
+async function notifyDriving(){
+  const LN = nat('LocalNotifications'); if(!LN || !document.hidden) return;
+  try{ await LN.schedule({ notifications: [{ id: 1001, title: 'Driving detected', body: 'Tap to choose which vehicle you are driving.', channelId: 'drive' }] }); }catch(e){}
+}
+const watchSaved = { get(){ try{ return localStorage.getItem('garage.watch') === '1'; }catch(e){ return false; } }, set(on){ try{ localStorage.setItem('garage.watch', on ? '1' : '0'); }catch(e){} } };
 async function loadTrips(){
   const { data, error } = await sb.from('trips').select('*').order('started_at', { ascending: false }).limit(2000);
   if(error) throw error;
@@ -806,6 +834,7 @@ function syncLoc(){
   }else if(!need && trk.locOn){ trk.locOn = false; loc.stop(); wake(false); }
 }
 function onFix(f){
+  trk.fix = f; trk.fixAt = Date.now();
   if(trk.drv && trk.drv.manual){ trk.man.add(f); trk.live = trk.man.meters; }
   else if(trk.det){ trk.det.feed(f); trk.live = trk.det.driving ? trk.det.meters : 0; }
   updateTrack();
@@ -817,13 +846,14 @@ function makeDet(){
       trk.drv = { startT: ev.t, vehicleId: null, manual: false, ignored: false };
       if(!loaded){ loadVehicles().then(renderPop).catch(() => {}); }
       if(!tripsLoaded) loadTrips().catch(() => {});
-      trk.pop = { kind: 'vehicle' }; renderPop(); updateTrack();
+      trk.pop = { kind: 'vehicle' }; renderPop(); updateTrack(); notifyDriving();
     },
     end: ev => { if(trk.drv && !trk.drv.manual) finishTrip(ev.meters, ev.startT, ev.endT, true); }
   });
 }
-function setWatch(on){
-  if(on){ if(!trk.det) trk.det = makeDet(); trk.watch = true; }
+function setWatch(on, keepSaved){
+  if(!keepSaved) watchSaved.set(on);
+  if(on){ prepNotify(); if(!trk.det) trk.det = makeDet(); trk.watch = true; }
   else{ trk.watch = false; trk.det = null; if(trk.drv && !trk.drv.manual){ trk.drv = null; if(trk.pop && trk.pop.kind === 'vehicle') trk.pop = null; renderPop(); } trk.live = trk.drv ? trk.live : 0; }
   syncLoc(); updateTrack();
 }
@@ -848,7 +878,8 @@ function finishTrip(meters, startT, endT, auto){
   if(!tripsLoaded) loadTrips().then(renderPop).catch(() => {});
   renderPop(); updateTrack();
 }
-setInterval(() => { if(trk.det && trk.det.driving) trk.det.check(Date.now()); }, 30000);
+setInterval(() => { if(trk.det && trk.det.driving) trk.det.check(Date.now()); if(current === 'trips') updateTrack(); }, 5000);
+document.addEventListener('visibilitychange', () => { if(trk.det && trk.det.driving) trk.det.check(Date.now()); updateTrack(); });
 
 function catButtons(box, p, sugg){
   const row = mk('div', 'row2'); box.appendChild(row);
@@ -989,7 +1020,14 @@ function updateTrack(){
     document.getElementById('tveh').textContent = d.vehicleId ? vName(d.vehicleId) : (d.ignored ? 'Not your trip' : 'Which vehicle?');
     document.getElementById('tkind').textContent = d.manual ? 'Trip in progress' : 'Driving detected';
   }
-  document.getElementById('twnote').textContent = trk.watch ? (trk.det && trk.det.driving ? 'Driving. Tracking miles.' : 'Watching for driving. Keep this screen on.') : 'Browsers cannot watch for driving in the background. The Android app can.';
+  let gps = '';
+  if(trk.watch || (d && d.manual)){
+    if(trk.fix){ const age = Math.max(0, Math.round((Date.now() - trk.fixAt) / 1000)); const sp = typeof trk.fix.speed === 'number' ? ' · ' + Math.round(trk.fix.speed * 2.23694) + ' mph' : ''; gps = ' GPS: last reading ' + age + ' s ago' + sp + '.'; }
+    else gps = ' GPS: waiting for the first reading...';
+  }
+  document.getElementById('twnote').textContent = trk.watch ? (trk.det && trk.det.driving ? 'Driving. Tracking miles.' : (isNative ? 'Watching for driving, even with the screen off.' : 'Watching for driving. Keep this screen on and the app open.')) + gps
+    : (isNative ? 'Turn this on to be asked which vehicle you are driving.' : 'A browser cannot watch for driving in the background. The Android app can.') + gps;
+  const ps = document.getElementById('tset'); if(ps) ps.hidden = !isNative;
 }
 views.trips = () => {
   app.innerHTML = `<div class="card">
@@ -1007,6 +1045,7 @@ views.trips = () => {
       </div>
       <label class="chk" for="tw" style="margin-top:14px"><input id="tw" type="checkbox"> Watch for driving and ask me which vehicle</label>
       <p class="note" id="twnote" style="margin:0"></p>
+      <button class="btn plain" id="tset" type="button" hidden style="margin-top:10px">Phone settings (location: Allow all the time)</button>
     </div>
     <div class="card"><h2>Trips</h2>
       <div class="row2"><div><label for="tfv">Vehicle</label><select id="tfv"></select></div>
@@ -1029,6 +1068,7 @@ views.trips = () => {
   $('tstart').onclick = () => { if($('tv').value) startManual($('tv').value); };
   $('tstop').onclick = stopTrip;
   $('tw').onchange = () => setWatch($('tw').checked);
+  $('tset').onclick = () => { const BG = nat('BackgroundGeolocation'); if(BG && BG.openSettings) BG.openSettings(); };
   $('tfv').onchange = () => { tf.veh = $('tfv').value; renderTripList(); };
   $('tfp').onchange = () => { tf.period = $('tfp').value; renderTripList(); };
   $('texp').onclick = exportCsv;
@@ -1068,6 +1108,7 @@ sb.auth.onAuthStateChange((event, session) => {
   if(recovering){ if(current !== 'recovery' && current !== 'home') setTimeout(() => show('recovery'), 0); return; }
   if(session && session.user){
     user = session.user;
+    if(watchSaved.get() && !trk.watch) setTimeout(() => { if(user) setWatch(true, true); }, 0);
     if(!inApp(current)) setTimeout(() => { history.replaceState({ v:'home', arg:null }, ''); show('home'); }, 0);
   } else if(event === 'SIGNED_OUT' || event === 'INITIAL_SESSION'){
     user = null;
