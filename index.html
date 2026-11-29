@@ -26,6 +26,14 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 var(--body);
 .band{background:var(--band);padding:12px 16px}
 .band-in{max-width:480px;margin:0 auto;display:flex;align-items:center;gap:14px}
 .brand{display:flex;align-items:center;gap:14px;background:none;border:0;padding:0;margin:0;color:inherit;font:inherit;cursor:pointer;text-align:left;-webkit-tap-highlight-color:transparent}
+.menu{margin-left:auto;position:relative}
+.menubtn{width:48px;height:48px;border:0;border-radius:10px;background:transparent;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.menubtn span{display:block;width:26px;height:3px;border-radius:2px;background:var(--band-ink)}
+.menubtn:focus-visible{outline:3px solid var(--band-ink);outline-offset:2px}
+.menulist{position:absolute;right:0;top:54px;min-width:200px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);padding:6px;z-index:40}
+.menulist button{display:block;width:100%;min-height:48px;padding:0 14px;border:0;background:none;border-radius:8px;text-align:left;font:600 18px var(--body);color:var(--ink);cursor:pointer}
+.menulist button:hover,.menulist button:focus-visible{background:var(--field);outline:none}
+.menulist button[aria-current=page]{color:var(--accent)}
 .brand:focus-visible{outline:3px solid var(--band-ink);outline-offset:4px;border-radius:12px}
 .logo{width:56px;height:56px;border-radius:12px;flex:none}
 .band h1{font:700 26px/1 var(--display);letter-spacing:.04em;text-transform:uppercase;color:var(--band-ink);margin:0}
@@ -95,6 +103,13 @@ details.raw pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.4 monosp
 <body>
 <header class="band"><div class="band-in">
   <button class="brand" id="brand" type="button" aria-label="Garage, go to all vehicles"><img class="logo" src="logo.png" alt=""><h1>Garage</h1></button>
+  <div class="menu" id="menu" hidden>
+    <button class="menubtn" id="menubtn" type="button" aria-label="Menu" aria-haspopup="true" aria-expanded="false" aria-controls="menulist"><span></span><span></span><span></span></button>
+    <div class="menulist" id="menulist" role="menu" hidden>
+      <button type="button" role="menuitem" id="m-veh">Your vehicles</button>
+      <button type="button" role="menuitem" id="m-trips">Mileage log</button>
+    </div>
+  </div>
 </div></header>
 <main id="app" aria-live="polite"></main>
 
@@ -141,7 +156,7 @@ function errText(e){
 
 /* ---------- views ---------- */
 const views = {};
-function show(name, arg){ current = name; views[name](arg); const f = app.querySelector('input'); if(f && !inApp(name)) f.focus({preventScroll:true}); }
+function show(name, arg){ current = name; closeMenu(); document.getElementById('menu').hidden = !inApp(name); markMenu(); views[name](arg); const f = app.querySelector('input'); if(f && !inApp(name)) f.focus({preventScroll:true}); }
 
 views.setup = () => {
   app.innerHTML = `<div class="card"><h2>Setup needed</h2>
@@ -324,6 +339,22 @@ document.getElementById('brand').onclick = () => {
   if(current === 'home'){ window.scrollTo(0, 0); return; }
   go('home');
 };
+function closeMenu(){ const l = document.getElementById('menulist'); if(l && !l.hidden){ l.hidden = true; document.getElementById('menubtn').setAttribute('aria-expanded', 'false'); } }
+function markMenu(){
+  document.getElementById('m-veh').toggleAttribute('aria-current', current === 'home' || current === 'vehicle' || current === 'vehicleForm' || current === 'recordForm');
+  document.getElementById('m-trips').toggleAttribute('aria-current', current === 'trips');
+  ['m-veh', 'm-trips'].forEach(id => { const b = document.getElementById(id); if(b.hasAttribute('aria-current')) b.setAttribute('aria-current', 'page'); });
+}
+document.getElementById('menubtn').onclick = e => {
+  e.stopPropagation();
+  const l = document.getElementById('menulist'), open = l.hidden;
+  l.hidden = !open; document.getElementById('menubtn').setAttribute('aria-expanded', String(open));
+  if(open) document.getElementById('m-veh').focus();
+};
+document.getElementById('m-veh').onclick = () => { closeMenu(); if(current === 'home') window.scrollTo(0, 0); else go('home'); };
+document.getElementById('m-trips').onclick = () => { closeMenu(); if(current !== 'trips') go('trips'); };
+document.addEventListener('click', e => { if(!e.target.closest('#menu')) closeMenu(); });
+document.addEventListener('keydown', e => { if(e.key === 'Escape'){ const l = document.getElementById('menulist'); if(l && !l.hidden){ closeMenu(); document.getElementById('menubtn').focus(); } } });
 function go(name, arg){ history.pushState({ v:name, arg: typeof arg === 'string' ? arg : null }, ''); show(name, arg); }
 function back(notice){ pendingNotice = notice || null; history.back(); }
 const vSpec = v => [v.year, v.make, v.model].filter(Boolean).join(' ');
