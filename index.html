@@ -946,6 +946,17 @@ function vehicleSelect(box, id, sel){
   if(sel && vById(sel)) s.value = sel;
   box.appendChild(s); return s;
 }
+// Adds the miles of a saved trip to the vehicle's mileage (reads the latest value first).
+async function addTripMiles(vid, miles){
+  const { data, error } = await sb.from('vehicles').select('id,current_mileage').eq('id', vid);
+  if(error) throw error;
+  const row = (data || []).find(x => x.id === vid);
+  if(!row || row.current_mileage == null) return null;            // no starting mileage entered yet
+  const next = Math.round(Number(row.current_mileage) + miles);
+  const r = await sb.from('vehicles').update({ current_mileage: next }).eq('id', vid);
+  if(r.error) throw r.error;
+  return next;
+}
 async function savePop(p, btn, status){
   const msg = document.getElementById('p-msg'), pu = document.getElementById('p-purpose'), vs = document.getElementById('p-veh');
   const vid = vs ? vs.value : p.vehicleId;
@@ -959,10 +970,15 @@ async function savePop(p, btn, status){
     else{
       Object.assign(row, { started_at: new Date(p.startT).toISOString(), ended_at: new Date(p.endT).toISOString(), miles: Math.round(p.miles * 100) / 100, source: p.auto ? 'auto' : 'manual' });
       const { error } = await sb.from('trips').insert(row); if(error) throw error;
+      try{
+        const next = await addTripMiles(vid, p.miles);
+        trk.note = next === null ? 'Trip saved. ' + vName(vid) + ' has no mileage yet, so its mileage was not changed.' : 'Trip saved. ' + vName(vid) + ' mileage is now ' + next.toLocaleString() + ' mi.';
+        await loadVehicles().catch(() => {});
+      }catch(e){ trk.note = 'Trip saved, but the vehicle mileage could not be updated. ' + errText(e); }
     }
     trk.pop = null; renderPop();
     await loadTrips().catch(() => {});
-    if(current === 'trips') renderTripList();
+    if(current === 'trips'){ renderTripList(); updateTrack(); } else if(current === 'home') show('home');
   }catch(e){ btn.disabled = false; msg.textContent = 'Could not save the trip. ' + errText(e); msg.className = 'msg err'; }
 }
 function renderPop(){
@@ -992,7 +1008,12 @@ function renderPop(){
   box.appendChild(mk('p', 'live', fmtMiles(edit ? p.trip.miles : p.miles)));
   box.appendChild(mk('p', 'note', fmtWhen(edit ? p.trip.started_at : p.startT)));
   box.appendChild(mk('label', null, 'Vehicle')).htmlFor = 'p-veh';
-  vehicleSelect(box, 'p-veh', p.vehicleId);
+  const vs = vehicleSelect(box, 'p-veh', p.vehicleId);
+  if(!edit){
+    const add = mk('p', 'note'); add.id = 'p-add'; box.appendChild(add);
+    const paintAdd = () => { const v = vById(vs.value); add.textContent = v && v.current_mileage != null ? 'Adds ' + fmtMiles(p.miles) + ' to this vehicle’s mileage (' + Number(v.current_mileage).toLocaleString() + ' mi now).' : 'This vehicle has no mileage yet, so its mileage will not change.'; };
+    vs.addEventListener('change', paintAdd); paintAdd();
+  }
   let sugg = null;
   if(!edit && !p.cat){ sugg = Tracker.suggestCategory(trips, p.vehicleId, p.startT); p.cat = sugg.category; }
   box.appendChild(mk('label', null, 'Was this business or personal?'));
