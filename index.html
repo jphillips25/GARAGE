@@ -803,7 +803,8 @@ views.recordForm = (arg) => {
 
 /* ---------- mileage tracker ---------- */
 let trips = [], tripsLoaded = false;
-const tf = { veh: 'all', period: 'month' };
+const tf = { veh: 'all', period: 'month', from: '', to: '' };
+const isoDay = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 const trk = { watch: false, drv: null, man: null, det: null, live: 0, err: '', note: '', locOn: false, pop: null, wake: null };
 const lastVeh = { get(){ try{ return localStorage.getItem('garage.lastVehicle'); }catch(e){ return null; } }, set(id){ try{ localStorage.setItem('garage.lastVehicle', id); }catch(e){} } };
 // Location source. The Android app supplies its own as window.GARAGE_LOCATION; the browser uses this one.
@@ -1011,8 +1012,15 @@ function periodStart(per){
   if(per === 'year') return [new Date(n.getFullYear(), 0, 1), null];
   return [null, null];
 }
+function customRange(){
+  const a = tf.from ? new Date(tf.from + 'T00:00:00') : null;               // local midnight, start of the first day
+  const b = tf.to ? new Date(tf.to + 'T00:00:00') : null; if(b) b.setDate(b.getDate() + 1);   // up to the end of the last day
+  return [a && !isNaN(a) ? a : null, b && !isNaN(b) ? b : null];
+}
+function rangeProblem(){ return tf.period === 'custom' && tf.from && tf.to && tf.from > tf.to; }
 function filteredTrips(){
-  const [a, b] = periodStart(tf.period);
+  if(rangeProblem()) return [];
+  const [a, b] = tf.period === 'custom' ? customRange() : periodStart(tf.period);
   return trips.filter(t => (tf.veh === 'all' || t.vehicle_id === tf.veh) && (!a || new Date(t.started_at) >= a) && (!b || new Date(t.started_at) < b));
 }
 function renderTripList(){
@@ -1086,7 +1094,9 @@ views.trips = () => {
     </div>
     <div class="card"><h2>Trips</h2>
       <div class="row2"><div><label for="tfv">Vehicle</label><select id="tfv"></select></div>
-        <div><label for="tfp">Period</label><select id="tfp"><option value="month">This month</option><option value="last">Last month</option><option value="year">This year</option><option value="all">All time</option></select></div></div>
+        <div><label for="tfp">Period</label><select id="tfp"><option value="month">This month</option><option value="last">Last month</option><option value="year">This year</option><option value="all">All time</option><option value="custom">Custom range…</option></select></div></div>
+      <div class="row2" id="tcust" hidden><div><label for="tfa">From</label><input id="tfa" type="date"></div><div><label for="tfb">To</label><input id="tfb" type="date"></div></div>
+      <p class="msg err" id="tcmsg" role="status" hidden>The start date is after the end date.</p>
       <div class="sums" id="tsum"></div>
       <div id="tl"></div>
       <button class="btn plain" id="texp" type="button" hidden>Download as spreadsheet (CSV)</button>
@@ -1100,6 +1110,8 @@ views.trips = () => {
     if(loaded && !vehicles.length) $('terr').textContent = 'Add a vehicle first, then come back here.';
   };
   $('tfp').value = tf.period;
+  const showCust = () => { $('tcust').hidden = tf.period !== 'custom'; $('tfa').value = tf.from; $('tfb').value = tf.to; $('tcmsg').hidden = !rangeProblem(); };
+  showCust();
   fill(); if(!loaded) loadVehicles().then(() => { if(current === 'trips'){ fill(); renderTripList(); } }).catch(e => { if(current === 'trips') say('Could not load your vehicles. ' + errText(e), 'err'); });
   $('back').onclick = () => back();
   $('tstart').onclick = () => { if($('tv').value) startManual($('tv').value); };
@@ -1107,7 +1119,13 @@ views.trips = () => {
   $('tw').onchange = () => setWatch($('tw').checked);
   $('tset').onclick = () => { const BG = nat('BackgroundGeolocation'); if(BG && BG.openSettings) BG.openSettings(); };
   $('tfv').onchange = () => { tf.veh = $('tfv').value; renderTripList(); };
-  $('tfp').onchange = () => { tf.period = $('tfp').value; renderTripList(); };
+  $('tfp').onchange = () => {
+    tf.period = $('tfp').value;
+    if(tf.period === 'custom' && !tf.from && !tf.to){ const n = new Date(); tf.from = isoDay(new Date(n.getFullYear(), n.getMonth(), 1)); tf.to = isoDay(n); }   // start with this month so it is never blank
+    showCust(); renderTripList();
+  };
+  $('tfa').onchange = () => { tf.from = $('tfa').value; showCust(); renderTripList(); };
+  $('tfb').onchange = () => { tf.to = $('tfb').value; showCust(); renderTripList(); };
   $('texp').onclick = exportCsv;
   renderTripList(); updateTrack();
   loadTrips().then(() => { if(current === 'trips') renderTripList(); }).catch(e => {
