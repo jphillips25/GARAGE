@@ -858,6 +858,10 @@ async function notifyDriving(){
   const LN = nat('LocalNotifications'); if(!LN || !document.hidden) return;
   try{ await LN.schedule({ notifications: [{ id: 1001, title: 'Driving detected', body: 'Tap to choose which vehicle you are driving.', channelId: 'drive' }] }); }catch(e){}
 }
+async function notifyTripSaved(miles, name){
+  const LN = nat('LocalNotifications'); if(!LN || !document.hidden) return;
+  try{ await LN.schedule({ notifications: [{ id: 1002, title: 'Trip saved as Personal', body: fmtMiles(miles) + (name ? ' in ' + name : '') + '. Tap to change it to Business.', channelId: 'drive' }] }); }catch(e){}
+}
 const watchSaved = { get(){ try{ return localStorage.getItem('garage.watch') === '1'; }catch(e){ return false; } }, set(on){ try{ localStorage.setItem('garage.watch', on ? '1' : '0'); }catch(e){} } };
 async function loadTrips(){
   const { data, error } = await sb.from('trips').select('*').order('started_at', { ascending: false }).limit(2000);
@@ -924,13 +928,70 @@ function finishTrip(meters, startT, endT, auto){
   const miles = meters / Tracker.M_PER_MI;
   if(d && d.ignored){ trk.pop = null; renderPop(); updateTrack(); return; }
   if(miles < 0.1){ trk.pop = null; trk.note = auto ? '' : 'No movement was recorded, so nothing was saved.'; renderPop(); updateTrack(); return; }
-  trk.note = '';
-  trk.pop = { kind: 'end', vehicleId: d && d.vehicleId || lastVeh.get(), startT, endT, miles, auto: !!auto, cat: null };
-  if(!tripsLoaded) loadTrips().then(renderPop).catch(() => {});
-  renderPop(); updateTrack();
+  trk.note = ''; trk.pop = null; renderPop();
+  // Save it right away as Personal so a trip is never lost if nobody taps Save. The card that follows lets you change it.
+  const t = { startT, endT, miles, auto: !!auto }, chosen = d && d.vehicleId || lastVeh.get();
+  (async () => {
+    if(!loaded) await loadVehicles().catch(() => {});
+    let vid = chosen;
+    if(vehicles.length && (!vid || !vById(vid))) vid = vehicles.length === 1 ? vehicles[0].id : null;
+    if(!vid){                                 // no way to tell which vehicle: ask, still preselected as Personal
+      trk.pop = Object.assign({ kind: 'end', vehicleId: null, cat: 'personal' }, t); renderPop(); updateTrack(); return;
+    }
+    autoSaveTrip(vid, t);
+  })();
 }
+const pendingTrips = {
+  get(){ try{ return JSON.parse(localStorage.getItem('garage.pendingTrips') || '[]'); }catch(e){ return []; } },
+  set(a){ try{ localStorage.setItem('garage.pendingTrips', JSON.stringify(a)); }catch(e){} }
+};
+const uuid = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+// Inserts the trip (same id every time, so a retry never makes a duplicate) and adds its miles to the vehicle.
+async function persistTrip(row, miles){
+  const r = await sb.from('trips').insert(row);
+  if(r.error && r.error.code !== '23505') throw r.error;          // 23505 = already saved earlier
+  let next;                                                         // number, null (vehicle has no mileage), undefined (not updated)
+  if(!r.error){ try{ next = await addTripMiles(row.vehicle_id, miles); }catch(e){ next = undefined; } await loadVehicles().catch(() => {}); }
+  return next;
+}
+function refreshTripViews(){
+  if(current === 'trips'){ renderTripList(); updateTrack(); } else if(current === 'home') show('home');
+}
+async function autoSaveTrip(vid, t){
+  const row = { id: uuid(), vehicle_id: vid, started_at: new Date(t.startT).toISOString(), ended_at: new Date(t.endT).toISOString(),
+                miles: Math.round(t.miles * 100) / 100, category: 'personal', purpose: null, source: t.auto ? 'auto' : 'manual' };
+  try{
+    const next = await persistTrip(row, t.miles);
+    const mileNote = next === undefined ? 'The vehicle’s mileage could not be updated.' : next === null ? vName(vid) + ' has no mileage yet, so its mileage was not changed.' : fmtMiles(t.miles) + ' added to ' + vName(vid) + '. Its mileage is now ' + next.toLocaleString() + ' mi.';
+    trk.note = 'Trip saved as Personal. ' + mileNote;
+    trk.pop = { kind: 'edit', justSaved: true, trip: row, mileNote };
+    renderPop(); notifyTripSaved(t.miles, vName(vid));
+    await loadTrips().catch(() => {}); refreshTripViews();
+  }catch(e){
+    pendingTrips.set(pendingTrips.get().concat([{ row, miles: t.miles }]));      // keep it on the phone and try again later
+    trk.note = 'Trip kept on this phone. It will save when you are back online.';
+    trk.pop = { kind: 'queued', trip: row }; renderPop(); updateTrack();
+  }
+}
+let retrying = false;
+async function retryPending(){
+  if(retrying || !user) return;
+  const q = pendingTrips.get(); if(!q.length) return;
+  retrying = true;
+  try{
+    const left = [];
+    for(const it of q){ try{ await persistTrip(it.row, it.miles); }catch(e){ left.push(it); } }
+    pendingTrips.set(left);
+    if(left.length < q.length){
+      trk.note = (q.length - left.length) + ' trip' + (q.length - left.length > 1 ? 's' : '') + ' saved to your account.';
+      if(trk.pop && trk.pop.kind === 'queued'){ trk.pop = null; renderPop(); }
+      await loadTrips().catch(() => {}); refreshTripViews();
+    }
+  }finally{ retrying = false; }
+}
+window.addEventListener('online', retryPending);
 setInterval(() => { if(trk.det && trk.det.driving) trk.det.check(Date.now()); if(current === 'trips') updateTrack(); }, 5000);
-document.addEventListener('visibilitychange', () => { if(trk.det && trk.det.driving) trk.det.check(Date.now()); updateTrack(); });
+document.addEventListener('visibilitychange', () => { if(trk.det && trk.det.driving) trk.det.check(Date.now()); updateTrack(); if(!document.hidden) retryPending(); });
 
 function catButtons(box, p, sugg){
   const row = mk('div', 'row2'); box.appendChild(row);
@@ -952,7 +1013,7 @@ async function addTripMiles(vid, miles){
   if(error) throw error;
   const row = (data || []).find(x => x.id === vid);
   if(!row || row.current_mileage == null) return null;            // no starting mileage entered yet
-  const next = Math.round(Number(row.current_mileage) + miles);
+  const next = Math.max(0, Math.round(Number(row.current_mileage) + miles));
   const r = await sb.from('vehicles').update({ current_mileage: next }).eq('id', vid);
   if(r.error) throw r.error;
   return next;
@@ -966,7 +1027,13 @@ async function savePop(p, btn, status){
   const row = { vehicle_id: vid, category: cat, purpose: pu && pu.value.trim() || null };
   btn.disabled = true; msg.textContent = ''; msg.className = 'msg';
   try{
-    if(p.kind === 'edit'){ const { error } = await sb.from('trips').update(row).eq('id', p.trip.id); if(error) throw error; }
+    if(p.kind === 'edit'){
+      const { error } = await sb.from('trips').update(row).eq('id', p.trip.id); if(error) throw error;
+      if(p.justSaved && vid !== p.trip.vehicle_id){
+        try{ const m = Number(p.trip.miles); await addTripMiles(p.trip.vehicle_id, -m); await addTripMiles(vid, m); await loadVehicles().catch(() => {}); }
+        catch(e){ trk.note = 'Trip updated, but the vehicle mileages could not be adjusted. ' + errText(e); }
+      }
+    }
     else{
       Object.assign(row, { started_at: new Date(p.startT).toISOString(), ended_at: new Date(p.endT).toISOString(), miles: Math.round(p.miles * 100) / 100, source: p.auto ? 'auto' : 'manual' });
       const { error } = await sb.from('trips').insert(row); if(error) throw error;
@@ -978,7 +1045,7 @@ async function savePop(p, btn, status){
     }
     trk.pop = null; renderPop();
     await loadTrips().catch(() => {});
-    if(current === 'trips'){ renderTripList(); updateTrack(); } else if(current === 'home') show('home');
+    refreshTripViews();
   }catch(e){ btn.disabled = false; msg.textContent = 'Could not save the trip. ' + errText(e); msg.className = 'msg err'; }
 }
 function renderPop(){
@@ -1004,9 +1071,16 @@ function renderPop(){
   // end of trip, or editing a saved trip
   const edit = p.kind === 'edit';
   if(edit){ p.vehicleId = p.trip.vehicle_id; if(p.cat === undefined) p.cat = p.trip.category === 'unsorted' ? null : p.trip.category; }
-  box.appendChild(mk('h2', null, edit ? 'Trip' : 'Trip finished'));
+  if(p.kind === 'queued'){
+    box.appendChild(mk('h2', null, 'Trip kept on this phone'));
+    box.appendChild(mk('p', 'live', fmtMiles(p.trip.miles)));
+    box.appendChild(mk('p', 'note', 'The server could not be reached. This trip is stored on your phone and will save to your account by itself when you are back online.'));
+    const ok = mk('button', 'btn primary', 'OK'); ok.type = 'button'; ok.onclick = () => { trk.pop = null; renderPop(); }; box.appendChild(ok); first(); return;
+  }
+  box.appendChild(mk('h2', null, edit ? (p.justSaved ? 'Trip saved' : 'Trip') : 'Trip finished'));
   box.appendChild(mk('p', 'live', fmtMiles(edit ? p.trip.miles : p.miles)));
   box.appendChild(mk('p', 'note', fmtWhen(edit ? p.trip.started_at : p.startT)));
+  if(p.justSaved) box.appendChild(mk('p', 'note', 'Saved as Personal. ' + p.mileNote + ' Change it below if you need to, then tap Save changes.'));
   box.appendChild(mk('label', null, 'Vehicle')).htmlFor = 'p-veh';
   const vs = vehicleSelect(box, 'p-veh', p.vehicleId);
   if(!edit){
@@ -1026,11 +1100,15 @@ function renderPop(){
     const later = mk('button', 'btn plain', 'Decide later'); later.type = 'button'; later.onclick = () => savePop(p, later, 'unsorted'); box.appendChild(later);
     const dis = mk('button', 'btn danger', 'Discard this trip'); dis.type = 'button'; dis.onclick = () => { trk.pop = null; renderPop(); }; box.appendChild(dis);
   }else{
-    const del = mk('button', 'btn danger', 'Delete trip'); del.type = 'button';
+    const del = mk('button', 'btn danger', p.justSaved ? 'Undo this trip' : 'Delete trip'); del.type = 'button';
     del.onclick = async () => {
-      if(del.dataset.sure !== '1'){ del.dataset.sure = '1'; del.textContent = 'Tap again to delete'; return; }
+      if(del.dataset.sure !== '1'){ del.dataset.sure = '1'; del.textContent = p.justSaved ? 'Tap again to remove this trip' : 'Tap again to delete'; return; }
       del.disabled = true;
-      try{ const { error } = await sb.from('trips').delete().eq('id', p.trip.id); if(error) throw error; trk.pop = null; renderPop(); await loadTrips().catch(() => {}); if(current === 'trips') renderTripList(); }
+      try{
+        const { error } = await sb.from('trips').delete().eq('id', p.trip.id); if(error) throw error;
+        if(p.justSaved){ try{ await addTripMiles(p.trip.vehicle_id, -Number(p.trip.miles)); await loadVehicles().catch(() => {}); }catch(e){} }   // undoing: take its miles back off
+        trk.pop = null; renderPop(); await loadTrips().catch(() => {}); refreshTripViews();
+      }
       catch(e){ del.disabled = false; msg.textContent = 'Could not delete. ' + errText(e); msg.className = 'msg err'; }
     };
     box.appendChild(del);
@@ -1198,6 +1276,7 @@ sb.auth.onAuthStateChange((event, session) => {
   if(session && session.user){
     user = session.user;
     if(watchSaved.get() && !trk.watch) setTimeout(() => { if(user) setWatch(true, true); }, 0);
+    setTimeout(retryPending, 1500);
     if(!inApp(current)) setTimeout(() => { history.replaceState({ v:'home', arg:null }, ''); show('home'); }, 0);
   } else if(event === 'SIGNED_OUT' || event === 'INITIAL_SESSION'){
     user = null;
